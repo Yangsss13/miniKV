@@ -51,6 +51,23 @@ func TestStoreRejectsEmptyKey(t *testing.T) {
 	}
 }
 
+func TestStoreRejectsWritesAfterClose(t *testing.T) {
+	store, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	if err := store.Close(); err != nil {
+		t.Fatalf("close store: %v", err)
+	}
+
+	if err := store.Set("task:1", "running"); err == nil {
+		t.Fatal("expected Set after Close to fail")
+	}
+	if err := store.Delete("task:1"); err == nil {
+		t.Fatal("expected Delete after Close to fail")
+	}
+}
+
 func TestStoreRecoversFromWAL(t *testing.T) {
 	dir := t.TempDir()
 
