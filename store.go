@@ -9,16 +9,18 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
+	"time"
 )
 
 const walFileName = "minikv.wal"
 
 // Store 是一款轻量级嵌入式键值存储，底层采用仅追加式预写日志（WAL）实现
 type Store struct {
-	mu     sync.RWMutex
-	data   map[string]string
-	wal    *os.File
-	closed bool
+	mu      sync.RWMutex
+	data    map[string]string
+	expires map[string]time.Time
+	wal     *os.File
+	closed  bool
 }
 
 type record struct {
@@ -39,8 +41,9 @@ func Open(dir string) (*Store, error) {
 	}
 
 	s := &Store{
-		data: make(map[string]string),
-		wal:  wal,
+		data:    make(map[string]string),
+		expires: make(map[string]time.Time),
+		wal:     wal,
 	}
 
 	if err := s.replay(); err != nil {
@@ -56,7 +59,7 @@ func Open(dir string) (*Store, error) {
 	return s, nil
 }
 
-func (s *Store) Set(key, value string) error {
+func (s *Store) Set(key string, value string) error {
 	if key == "" {
 		return errors.New("key is empty")
 	}
@@ -68,14 +71,42 @@ func (s *Store) Set(key, value string) error {
 		return err
 	}
 	s.data[key] = value
+	delete(s.expires, key)
+	return nil
+}
+
+func (s *Store) SetWithTTL(key string, value string, ttl time.Duration) error {
+	if key == "" {
+		return errors.New("key is empty")
+	}
+	if ttl <= 0 {
+		return errors.New("ttl must be positive")
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if err := s.append(record{Op: "set", Key: key, Value: value}); err != nil {
+		return err
+	}
+	s.data[key] = value
+	s.expires[key] = time.Now().Add(ttl)
 	return nil
 }
 
 func (s *Store) Get(key string) (string, bool) {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
+	s.mu.Lock()
+	defer s.mu.Unlock()
 
 	value, ok := s.data[key]
+	if !ok {
+		return "", false
+	}
+	if expireAt, ok := s.expires[key]; ok && time.Now().After(expireAt) {
+		delete(s.data, key)
+		delete(s.expires, key)
+		return "", false
+	}
 	return value, ok
 }
 
@@ -91,6 +122,7 @@ func (s *Store) Delete(key string) error {
 		return err
 	}
 	delete(s.data, key)
+	delete(s.expires, key)
 	return nil
 }
 
@@ -119,8 +151,10 @@ func (s *Store) replay() error {
 		switch r.Op {
 		case "set":
 			s.data[r.Key] = r.Value
+			delete(s.expires, r.Key)
 		case "del":
 			delete(s.data, r.Key)
+			delete(s.expires, r.Key)
 		default:
 			return fmt.Errorf("unknown wal op %q", r.Op)
 		}

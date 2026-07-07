@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"sync"
 	"testing"
+	"time"
 )
 
 func TestStoreSetGetDelete(t *testing.T) {
@@ -65,6 +66,72 @@ func TestStoreRejectsWritesAfterClose(t *testing.T) {
 	}
 	if err := store.Delete("task:1"); err == nil {
 		t.Fatal("expected Delete after Close to fail")
+	}
+}
+
+func TestStoreSetWithTTL(t *testing.T) {
+	store, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	defer store.Close()
+
+	if err := store.SetWithTTL("task:1", "running", 30*time.Millisecond); err != nil {
+		t.Fatalf("set with ttl: %v", err)
+	}
+	value, ok := store.Get("task:1")
+	if !ok {
+		t.Fatal("expected key to exist before ttl expires")
+	}
+	if value != "running" {
+		t.Fatalf("value = %q, want %q", value, "running")
+	}
+
+	time.Sleep(50 * time.Millisecond)
+	if _, ok := store.Get("task:1"); ok {
+		t.Fatal("expected key to expire")
+	}
+}
+
+func TestStoreSetClearsTTL(t *testing.T) {
+	store, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	defer store.Close()
+
+	if err := store.SetWithTTL("task:1", "running", 30*time.Millisecond); err != nil {
+		t.Fatalf("set with ttl: %v", err)
+	}
+	if err := store.Set("task:1", "success"); err != nil {
+		t.Fatalf("set: %v", err)
+	}
+
+	time.Sleep(50 * time.Millisecond)
+	value, ok := store.Get("task:1")
+	if !ok {
+		t.Fatal("expected Set to clear old ttl")
+	}
+	if value != "success" {
+		t.Fatalf("value = %q, want %q", value, "success")
+	}
+}
+
+func TestStoreRejectsInvalidTTL(t *testing.T) {
+	store, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	defer store.Close()
+
+	if err := store.SetWithTTL("task:1", "running", 0); err == nil {
+		t.Fatal("expected zero ttl to fail")
+	}
+	if err := store.SetWithTTL("task:1", "running", -time.Second); err == nil {
+		t.Fatal("expected negative ttl to fail")
+	}
+	if err := store.SetWithTTL("", "running", time.Second); err == nil {
+		t.Fatal("expected empty key to fail")
 	}
 }
 
