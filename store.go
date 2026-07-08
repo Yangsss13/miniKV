@@ -1,4 +1,4 @@
-package minikV
+package miniKV
 
 import (
 	"bufio"
@@ -12,7 +12,7 @@ import (
 	"time"
 )
 
-const walFileName = "minikv.wal"
+const walFileName = "miniKV.wal"
 
 // Store 是一款轻量级嵌入式键值存储，底层采用仅追加式预写日志（WAL）实现
 type Store struct {
@@ -24,9 +24,10 @@ type Store struct {
 }
 
 type record struct {
-	Op    string `json:"op"`
-	Key   string `json:"key"`
-	Value string `json:"value,omitempty"`
+	Op       string    `json:"op"`
+	Key      string    `json:"key"`
+	Value    string    `json:"value,omitempty"`
+	ExpireAt time.Time `json:"expire_at,omitempty"`
 }
 
 func Open(dir string) (*Store, error) {
@@ -86,11 +87,12 @@ func (s *Store) SetWithTTL(key string, value string, ttl time.Duration) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	if err := s.append(record{Op: "set", Key: key, Value: value}); err != nil {
+	expireAt := time.Now().Add(ttl)
+	if err := s.append(record{Op: "set", Key: key, Value: value, ExpireAt: expireAt}); err != nil {
 		return err
 	}
 	s.data[key] = value
-	s.expires[key] = time.Now().Add(ttl)
+	s.expires[key] = expireAt
 	return nil
 }
 
@@ -150,8 +152,17 @@ func (s *Store) replay() error {
 		}
 		switch r.Op {
 		case "set":
+			if !r.ExpireAt.IsZero() && !time.Now().Before(r.ExpireAt) {
+				delete(s.data, r.Key)
+				delete(s.expires, r.Key)
+				continue
+			}
 			s.data[r.Key] = r.Value
-			delete(s.expires, r.Key)
+			if r.ExpireAt.IsZero() {
+				delete(s.expires, r.Key)
+			} else {
+				s.expires[r.Key] = r.ExpireAt
+			}
 		case "del":
 			delete(s.data, r.Key)
 			delete(s.expires, r.Key)

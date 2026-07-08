@@ -1,4 +1,4 @@
-package minikV
+package miniKV
 
 import (
 	"fmt"
@@ -170,6 +170,67 @@ func TestStoreRecoversFromWAL(t *testing.T) {
 	}
 	if value != "success" {
 		t.Fatalf("value = %q, want %q", value, "success")
+	}
+}
+
+func TestStoreRecoversTTLFromWAL(t *testing.T) {
+	dir := t.TempDir()
+
+	store, err := Open(dir)
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	if err := store.SetWithTTL("task:1", "running", 200*time.Millisecond); err != nil {
+		t.Fatalf("set with ttl: %v", err)
+	}
+	if err := store.Close(); err != nil {
+		t.Fatalf("close store: %v", err)
+	}
+
+	reopened, err := Open(dir)
+	if err != nil {
+		t.Fatalf("reopen store: %v", err)
+	}
+	defer reopened.Close()
+
+	value, ok := reopened.Get("task:1")
+	if !ok {
+		t.Fatal("expected ttl key to recover before expiration")
+	}
+	if value != "running" {
+		t.Fatalf("value = %q, want %q", value, "running")
+	}
+
+	time.Sleep(250 * time.Millisecond)
+	if _, ok := reopened.Get("task:1"); ok {
+		t.Fatal("expected recovered ttl key to expire")
+	}
+}
+
+func TestStoreDoesNotRecoverExpiredTTL(t *testing.T) {
+	dir := t.TempDir()
+
+	store, err := Open(dir)
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	if err := store.SetWithTTL("task:1", "running", 30*time.Millisecond); err != nil {
+		t.Fatalf("set with ttl: %v", err)
+	}
+	if err := store.Close(); err != nil {
+		t.Fatalf("close store: %v", err)
+	}
+
+	time.Sleep(50 * time.Millisecond)
+
+	reopened, err := Open(dir)
+	if err != nil {
+		t.Fatalf("reopen store: %v", err)
+	}
+	defer reopened.Close()
+
+	if _, ok := reopened.Get("task:1"); ok {
+		t.Fatal("expired ttl key should not recover")
 	}
 }
 
