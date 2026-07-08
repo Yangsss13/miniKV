@@ -13,14 +13,19 @@ import (
 )
 
 const walFileName = "miniKV.wal"
+const compactFileName = "miniKV.wal.compact"
+const cleanupInterval = 25 * time.Millisecond
 
 // Store 是一款轻量级嵌入式键值存储，底层采用仅追加式预写日志（WAL）实现
 type Store struct {
-	mu      sync.RWMutex
-	data    map[string]string
-	expires map[string]time.Time
-	wal     *os.File
-	closed  bool
+	mu          sync.RWMutex
+	data        map[string]string
+	expires     map[string]time.Time
+	dir         string
+	wal         *os.File
+	closed      bool
+	cleanerStop chan struct{}
+	cleanerDone chan struct{}
 }
 
 type record struct {
@@ -42,9 +47,12 @@ func Open(dir string) (*Store, error) {
 	}
 
 	s := &Store{
-		data:    make(map[string]string),
-		expires: make(map[string]time.Time),
-		wal:     wal,
+		data:        make(map[string]string),
+		expires:     make(map[string]time.Time),
+		dir:         dir,
+		wal:         wal,
+		cleanerStop: make(chan struct{}),
+		cleanerDone: make(chan struct{}),
 	}
 
 	if err := s.replay(); err != nil {
@@ -56,6 +64,8 @@ func Open(dir string) (*Store, error) {
 		_ = wal.Close()
 		return nil, fmt.Errorf("seek wal end: %w", err)
 	}
+
+	go s.runCleaner()
 
 	return s, nil
 }
@@ -130,13 +140,81 @@ func (s *Store) Delete(key string) error {
 
 func (s *Store) Close() error {
 	s.mu.Lock()
-	defer s.mu.Unlock()
-
 	if s.closed {
+		s.mu.Unlock()
 		return nil
 	}
 	s.closed = true
+	close(s.cleanerStop)
+	s.mu.Unlock()
+
+	<-s.cleanerDone
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	return s.wal.Close()
+}
+
+func (s *Store) Compact() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if s.closed {
+		return errors.New("store is closed")
+	}
+
+	now := time.Now()
+	compactPath := filepath.Join(s.dir, compactFileName)
+	compactFile, err := os.OpenFile(compactPath, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0644)
+	if err != nil {
+		return fmt.Errorf("open compact wal: %w", err)
+	}
+
+	encoder := json.NewEncoder(compactFile)
+	for key, value := range s.data {
+		expireAt, hasTTL := s.expires[key]
+		if hasTTL && !now.Before(expireAt) {
+			delete(s.data, key)
+			delete(s.expires, key)
+			continue
+		}
+
+		r := record{Op: "set", Key: key, Value: value}
+		if hasTTL {
+			r.ExpireAt = expireAt
+		}
+		if err := encoder.Encode(r); err != nil {
+			_ = compactFile.Close()
+			return fmt.Errorf("write compact wal: %w", err)
+		}
+	}
+	if err := compactFile.Sync(); err != nil {
+		_ = compactFile.Close()
+		return fmt.Errorf("sync compact wal: %w", err)
+	}
+	if err := compactFile.Close(); err != nil {
+		return fmt.Errorf("close compact wal: %w", err)
+	}
+
+	if err := s.wal.Close(); err != nil {
+		return fmt.Errorf("close current wal: %w", err)
+	}
+
+	walPath := filepath.Join(s.dir, walFileName)
+	if err := os.Rename(compactPath, walPath); err != nil {
+		return fmt.Errorf("replace wal: %w", err)
+	}
+
+	wal, err := os.OpenFile(walPath, os.O_CREATE|os.O_RDWR, 0644)
+	if err != nil {
+		return fmt.Errorf("reopen wal: %w", err)
+	}
+	if _, err := wal.Seek(0, io.SeekEnd); err != nil {
+		_ = wal.Close()
+		return fmt.Errorf("seek compacted wal end: %w", err)
+	}
+	s.wal = wal
+	return nil
 }
 
 func (s *Store) replay() error {
@@ -192,4 +270,32 @@ func (s *Store) append(r record) error {
 		return fmt.Errorf("sync wal: %w", err)
 	}
 	return nil
+}
+
+func (s *Store) runCleaner() {
+	defer close(s.cleanerDone)
+
+	ticker := time.NewTicker(cleanupInterval)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-ticker.C:
+			s.cleanupExpired(time.Now())
+		case <-s.cleanerStop:
+			return
+		}
+	}
+}
+
+func (s *Store) cleanupExpired(now time.Time) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	for key, expireAt := range s.expires {
+		if !now.Before(expireAt) {
+			delete(s.data, key)
+			delete(s.expires, key)
+		}
+	}
 }

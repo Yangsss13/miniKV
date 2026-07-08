@@ -2,6 +2,8 @@ package miniKV
 
 import (
 	"fmt"
+	"os"
+	"path/filepath"
 	"sync"
 	"testing"
 	"time"
@@ -90,6 +92,29 @@ func TestStoreSetWithTTL(t *testing.T) {
 	time.Sleep(50 * time.Millisecond)
 	if _, ok := store.Get("task:1"); ok {
 		t.Fatal("expected key to expire")
+	}
+}
+
+func TestStorePeriodicallyCleansExpiredKeys(t *testing.T) {
+	store, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	defer store.Close()
+
+	if err := store.SetWithTTL("task:1", "running", 30*time.Millisecond); err != nil {
+		t.Fatalf("set with ttl: %v", err)
+	}
+
+	time.Sleep(80 * time.Millisecond)
+
+	store.mu.RLock()
+	_, inData := store.data["task:1"]
+	_, inExpires := store.expires["task:1"]
+	store.mu.RUnlock()
+
+	if inData || inExpires {
+		t.Fatal("expected cleaner to remove expired key")
 	}
 }
 
@@ -231,6 +256,97 @@ func TestStoreDoesNotRecoverExpiredTTL(t *testing.T) {
 
 	if _, ok := reopened.Get("task:1"); ok {
 		t.Fatal("expired ttl key should not recover")
+	}
+}
+
+func TestStoreCompactRewritesWALWithCurrentState(t *testing.T) {
+	dir := t.TempDir()
+
+	store, err := Open(dir)
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	if err := store.Set("task:1", "pending"); err != nil {
+		t.Fatalf("set task:1 pending: %v", err)
+	}
+	if err := store.Set("task:1", "running"); err != nil {
+		t.Fatalf("set task:1 running: %v", err)
+	}
+	if err := store.Set("task:1", "success"); err != nil {
+		t.Fatalf("set task:1 success: %v", err)
+	}
+	if err := store.Set("task:2", "deleted"); err != nil {
+		t.Fatalf("set task:2: %v", err)
+	}
+	if err := store.Delete("task:2"); err != nil {
+		t.Fatalf("delete task:2: %v", err)
+	}
+
+	before, err := os.Stat(filepath.Join(dir, walFileName))
+	if err != nil {
+		t.Fatalf("stat wal before compact: %v", err)
+	}
+	if err := store.Compact(); err != nil {
+		t.Fatalf("compact: %v", err)
+	}
+	after, err := os.Stat(filepath.Join(dir, walFileName))
+	if err != nil {
+		t.Fatalf("stat wal after compact: %v", err)
+	}
+	if after.Size() >= before.Size() {
+		t.Fatalf("wal size after compact = %d, want less than %d", after.Size(), before.Size())
+	}
+	if err := store.Close(); err != nil {
+		t.Fatalf("close store: %v", err)
+	}
+
+	reopened, err := Open(dir)
+	if err != nil {
+		t.Fatalf("reopen store: %v", err)
+	}
+	defer reopened.Close()
+
+	value, ok := reopened.Get("task:1")
+	if !ok {
+		t.Fatal("expected task:1 to recover")
+	}
+	if value != "success" {
+		t.Fatalf("value = %q, want %q", value, "success")
+	}
+	if _, ok := reopened.Get("task:2"); ok {
+		t.Fatal("deleted key should not recover after compact")
+	}
+}
+
+func TestStoreCompactPreservesTTL(t *testing.T) {
+	dir := t.TempDir()
+
+	store, err := Open(dir)
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	if err := store.SetWithTTL("task:1", "running", 200*time.Millisecond); err != nil {
+		t.Fatalf("set with ttl: %v", err)
+	}
+	if err := store.Compact(); err != nil {
+		t.Fatalf("compact: %v", err)
+	}
+	if err := store.Close(); err != nil {
+		t.Fatalf("close store: %v", err)
+	}
+
+	reopened, err := Open(dir)
+	if err != nil {
+		t.Fatalf("reopen store: %v", err)
+	}
+	defer reopened.Close()
+
+	if value, ok := reopened.Get("task:1"); !ok || value != "running" {
+		t.Fatalf("get task:1 = %q, %v; want running, true", value, ok)
+	}
+	time.Sleep(250 * time.Millisecond)
+	if _, ok := reopened.Get("task:1"); ok {
+		t.Fatal("expected compacted ttl key to expire")
 	}
 }
 
