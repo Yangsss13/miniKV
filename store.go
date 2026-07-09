@@ -14,7 +14,11 @@ import (
 
 const walFileName = "miniKV.wal"
 const compactFileName = "miniKV.wal.compact"
-const cleanupInterval = 25 * time.Millisecond
+const defaultCleanupInterval = time.Second
+
+type Options struct {
+	CleanupInterval time.Duration
+}
 
 // Store 是一款轻量级嵌入式键值存储，底层采用仅追加式预写日志（WAL）实现
 type Store struct {
@@ -24,6 +28,7 @@ type Store struct {
 	dir         string
 	wal         *os.File
 	closed      bool
+	cleanupEvery time.Duration
 	cleanerStop chan struct{}
 	cleanerDone chan struct{}
 }
@@ -36,6 +41,14 @@ type record struct {
 }
 
 func Open(dir string) (*Store, error) {
+	return OpenWithOptions(dir, Options{})
+}
+
+func OpenWithOptions(dir string, opts Options) (*Store, error) {
+	if opts.CleanupInterval <= 0 {
+		opts.CleanupInterval = defaultCleanupInterval
+	}
+
 	if err := os.MkdirAll(dir, 0755); err != nil {
 		return nil, fmt.Errorf("create store dir: %w", err)
 	}
@@ -51,6 +64,7 @@ func Open(dir string) (*Store, error) {
 		expires:     make(map[string]time.Time),
 		dir:         dir,
 		wal:         wal,
+		cleanupEvery: opts.CleanupInterval,
 		cleanerStop: make(chan struct{}),
 		cleanerDone: make(chan struct{}),
 	}
@@ -275,7 +289,7 @@ func (s *Store) append(r record) error {
 func (s *Store) runCleaner() {
 	defer close(s.cleanerDone)
 
-	ticker := time.NewTicker(cleanupInterval)
+	ticker := time.NewTicker(s.cleanupEvery)
 	defer ticker.Stop()
 
 	for {

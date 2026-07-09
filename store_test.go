@@ -96,7 +96,9 @@ func TestStoreSetWithTTL(t *testing.T) {
 }
 
 func TestStorePeriodicallyCleansExpiredKeys(t *testing.T) {
-	store, err := Open(t.TempDir())
+	store, err := OpenWithOptions(t.TempDir(), Options{
+		CleanupInterval: 10 * time.Millisecond,
+	})
 	if err != nil {
 		t.Fatalf("open store: %v", err)
 	}
