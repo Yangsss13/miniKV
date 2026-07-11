@@ -1,94 +1,192 @@
-# MiniKV v1 / v1.5 设计
+# MiniKV
 
-MiniKV 的定位是轻量级嵌入式 KV 存储组件。v1 先证明 `map + WAL + recovery + lock` 这条主链路，v1.5 再补 TTL、过期删除、compaction 和 benchmark，让它更适合放进简历。
+MiniKV 是一个基于 Go 实现的轻量级嵌入式 KV 存储组件，定位是 MiniKVX-Agent 的底层运行状态存储，同时也可以作为独立技术项目展示。
 
-## 核心 API
+它不是数据库内核项目，也不主打“高性能分布式存储”。当前目标是小而完整：能跑、能测、能讲清楚 WAL、恢复、并发安全、TTL 过期删除和 WAL 压缩。
+
+## 功能特性
+
+- 基于 `map[string]string` 的内存索引。
+- 支持 `Set`、`Get`、`Delete`。
+- 支持 `SetWithTTL` 设置过期 key。
+- 使用 JSON Lines 格式实现 WAL 追加日志。
+- 服务启动时通过 replay WAL 恢复内存状态。
+- WAL 中记录 TTL 的绝对过期时间 `expire_at`，重启后仍能保持正确过期语义。
+- 支持 `Get` 时惰性删除过期 key。
+- 支持后台定期清理过期 key，清理间隔可配置。
+- 支持手动 WAL compaction，解决日志文件持续增长问题。
+- 使用 `sync.RWMutex` 保证并发访问安全。
+- 提供单元测试、race 检测和基础 benchmark。
+
+## 基本用法
 
 ```go
-type Store struct {
-    // 内部维护内存索引、WAL 文件句柄和读写锁。
+store, err := minikv.Open("./data")
+if err != nil {
+    panic(err)
+}
+defer store.Close()
+
+if err := store.Set("task:1", "running"); err != nil {
+    panic(err)
 }
 
-func Open(path string) (*Store, error)
-func (s *Store) Set(key string, value string) error
-func (s *Store) Get(key string) (string, bool)
-func (s *Store) Delete(key string) error
-func (s *Store) Close() error
+value, ok := store.Get("task:1")
+if ok {
+    fmt.Println(value)
+}
+
+if err := store.Delete("task:1"); err != nil {
+    panic(err)
+}
 ```
 
-v1.5 可以扩展：
+设置 TTL：
 
 ```go
-func (s *Store) SetWithTTL(key string, value string, ttl time.Duration) error
-func (s *Store) Compact() error
+store.SetWithTTL("task:2", "pending", 10*time.Second)
+```
+
+自定义后台清理间隔：
+
+```go
+store, err := minikv.OpenWithOptions("./data", minikv.Options{
+    CleanupInterval: time.Minute,
+})
 ```
 
 ## WAL 记录格式
 
-v1 使用 JSON Lines，便于调试和理解。
+MiniKV 使用 JSON Lines 作为 WAL 格式，一行表示一条操作记录：
 
 ```json
 {"op":"set","key":"task:1","value":"running"}
+{"op":"set","key":"task:2","value":"pending","expire_at":"2026-07-08T10:00:10Z"}
 {"op":"del","key":"task:1"}
 ```
 
-v1.5 可增加过期时间字段：
-
-```json
-{"op":"set","key":"task:1","value":"running","expire_at":1780000000}
-{"op":"del","key":"task:1"}
-```
+`SetWithTTL` 写入 WAL 时记录的是绝对过期时间 `expire_at`，而不是相对 TTL。这样可以避免服务重启后 key 被重新赋予完整 TTL，导致生命周期被错误延长。
 
 ## 写入流程
 
-1. 获取写锁。
-2. 将操作追加到 WAL。
-3. 刷盘。
-4. 更新内存 map。
-5. 释放写锁。
+`Set` 和 `Delete` 都遵循“先写 WAL，再更新内存”的顺序：
+
+```text
+校验参数
+加写锁
+追加 WAL 记录
+Sync 刷盘
+更新 data/expires
+释放写锁
+```
+
+如果 WAL 写入失败，内存不会更新。这样可以避免出现“当前进程里看到了新状态，但重启后无法恢复”的问题。
 
 ## 恢复流程
 
-1. 打开 WAL 文件。
-2. 从头读取每一行。
-3. 如果是 `set`，写入内存 map。
-4. 如果是 `del`，从内存 map 删除。
-5. 读完后 Store 进入可用状态。
+`Open(dir)` 会从 WAL 中恢复内存状态：
 
-## TTL 设计
+```text
+创建空的 data/expires
+打开 minikv.wal
+将文件指针移动到 WAL 开头
+逐行读取 JSON 记录
+set：恢复 data 和可选 expire_at
+del：删除 data 和 expires
+将文件指针移动到 WAL 末尾，准备后续追加写
+```
 
-v1.5 的 TTL 不追求复杂，只做两种删除策略：
+如果 replay 时发现 TTL 记录已经过期，MiniKV 会跳过该 key，不再恢复到内存中。
 
-1. 惰性删除：`Get` 时发现 key 已过期，删除内存状态并返回不存在。
-2. 定期删除：后台 ticker 定期扫描一部分或全部 key，清理过期数据。
+## TTL 过期策略
 
-注意：过期删除是否写 WAL 要保持语义清晰。为了恢复后一致，过期删除可以追加 `del` 记录；如果暂时不写，也必须在 replay 后根据 `expire_at` 再过滤过期 key。
+MiniKV 使用 `expires map[string]time.Time` 保存设置了 TTL 的 key 的绝对过期时间。
 
-## Compaction 设计
+当前实现结合了两种过期删除策略：
 
-WAL 会持续增长，v1.5 需要提供手动 compaction：
+- 惰性删除：`Get` 时检查 key 是否过期，如果已过期，就删除 `data` 和 `expires`，并返回不存在。
+- 定期删除：后台 cleaner 定期扫描 `expires`，主动清理过期 key。
 
-1. 获取写锁，阻止新的写入。
-2. 将当前未过期的内存状态写入临时 WAL 文件。
-3. 刷盘并关闭临时文件。
-4. 原子替换旧 WAL。
-5. 重新打开 WAL，继续追加。
+定期删除扫描的是 `expires`，不是全量 `data`。这样可以跳过所有永久 key，减少扫描范围。
 
-这能回答面试里的关键问题：WAL 文件无限增长怎么办？
+当前版本仍然会全量扫描 `expires`。如果 TTL key 数量很大，后续可以优化为：
 
-## v1 测试点
+- 分批扫描。
+- 抽样扫描。
+- 最小堆。
+- 时间轮。
 
-- Set 后可以 Get。
-- Delete 后 Get 不到。
-- Close 后重新 Open 能恢复数据。
-- Delete 的数据重启后不会恢复。
-- 并发 Set/Get 不发生数据竞争。
+## WAL Compaction
 
-## v1.5 测试点
+WAL 是追加写入的，如果一直保留所有历史操作，文件会越来越大，启动 replay 也会越来越慢。
 
-- TTL 到期后 Get 不到。
-- 未到期 key 可以正常 Get。
-- 重启后已过期 key 不恢复。
-- Compaction 后数据仍正确。
-- Compaction 后 WAL 体积或记录数减少。
-- Benchmark 覆盖 Set/Get/Delete 基础性能。
+`Compact()` 会根据当前内存状态重写 WAL：
+
+```text
+加写锁
+跳过已删除 key
+跳过已过期 TTL key
+将当前仍有效的 key 写入临时 WAL
+Sync 临时 WAL
+关闭旧 WAL
+用临时 WAL 替换旧 WAL
+重新打开 WAL，并移动到文件末尾
+释放写锁
+```
+
+Compaction 后的新 WAL 表示的是“当前仍然有效的最终状态”，不是完整历史。因此已经删除的 key 不需要再写 tombstone。
+
+Compaction 必须持有写锁，因为它需要基于 `data/expires` 生成一个一致的状态快照。如果同时发生 `Set`、`Delete`、惰性删除或后台 cleaner 删除，新 WAL 就可能和真实状态不一致。
+
+## 测试
+
+运行单元测试：
+
+```bash
+go test ./...
+```
+
+运行 race 检测：
+
+```bash
+go test -race ./...
+```
+
+当前测试覆盖：
+
+- `Set/Get/Delete`。
+- 空 key 校验。
+- `Close` 后拒绝写入。
+- WAL 重启恢复。
+- TTL 过期。
+- TTL 从 WAL 恢复。
+- 后台定期删除。
+- WAL compaction。
+- 并发 `Set/Get`。
+
+## Benchmark
+
+运行 benchmark：
+
+```bash
+go test -bench BenchmarkStore -benchmem -run none -count=1 .
+```
+
+一次本地示例结果：
+
+```text
+BenchmarkStoreSet-32             333413 ns/op     355 B/op    4 allocs/op
+BenchmarkStoreGet-32                 72 ns/op      13 B/op    1 allocs/op
+BenchmarkStoreSetWithTTL-32      313828 ns/op     467 B/op    4 allocs/op
+BenchmarkStoreCompact-32       17883733 ns/op   13500 B/op  136 allocs/op
+```
+
+`Set` 和 `SetWithTTL` 每次都会写 WAL 并调用 `Sync` 刷盘，所以写入明显慢于 `Get`。这是当前版本为了恢复可靠性做出的取舍。
+
+## 当前限制
+
+- WAL 使用 JSON Lines，便于阅读和调试，但不如二进制格式紧凑。
+- 每次写入都调用 `Sync`，提高恢复语义，但写性能较低。
+- 定期删除目前全量扫描 `expires`。
+- Compaction 需要手动触发，暂未根据 WAL 文件大小自动触发。
+- 当前不实现 LSM Tree、MVCC、Raft、分布式复制和 Snapshot。
