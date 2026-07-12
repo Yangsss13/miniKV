@@ -14,6 +14,7 @@ import (
 
 const walFileName = "miniKV.wal"
 const compactFileName = "miniKV.wal.compact"
+const lockFileName = "miniKV.lock"
 const defaultCleanupInterval = time.Second
 
 type Options struct {
@@ -27,6 +28,7 @@ type Store struct {
 	expires     map[string]time.Time
 	dir         string
 	wal         *os.File
+	lockFile    *os.File
 	closed      bool
 	cleanupEvery time.Duration
 	cleanerStop chan struct{}
@@ -53,9 +55,15 @@ func OpenWithOptions(dir string, opts Options) (*Store, error) {
 		return nil, fmt.Errorf("create store dir: %w", err)
 	}
 
+	lockFile, err := acquireDirLock(dir)
+	if err != nil {
+		return nil, err
+	}
+
 	walPath := filepath.Join(dir, walFileName)
 	wal, err := os.OpenFile(walPath, os.O_CREATE|os.O_RDWR, 0644)
 	if err != nil {
+		_ = releaseDirLock(dir, lockFile)
 		return nil, fmt.Errorf("open wal: %w", err)
 	}
 
@@ -64,6 +72,7 @@ func OpenWithOptions(dir string, opts Options) (*Store, error) {
 		expires:     make(map[string]time.Time),
 		dir:         dir,
 		wal:         wal,
+		lockFile:    lockFile,
 		cleanupEvery: opts.CleanupInterval,
 		cleanerStop: make(chan struct{}),
 		cleanerDone: make(chan struct{}),
@@ -71,11 +80,13 @@ func OpenWithOptions(dir string, opts Options) (*Store, error) {
 
 	if err := s.replay(); err != nil {
 		_ = wal.Close()
+		_ = releaseDirLock(dir, lockFile)
 		return nil, err
 	}
 
 	if _, err := wal.Seek(0, io.SeekEnd); err != nil {
 		_ = wal.Close()
+		_ = releaseDirLock(dir, lockFile)
 		return nil, fmt.Errorf("seek wal end: %w", err)
 	}
 
@@ -166,7 +177,12 @@ func (s *Store) Close() error {
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.wal.Close()
+	walErr := s.wal.Close()
+	lockErr := releaseDirLock(s.dir, s.lockFile)
+	if walErr != nil {
+		return walErr
+	}
+	return lockErr
 }
 
 func (s *Store) Compact() error {
@@ -312,4 +328,41 @@ func (s *Store) cleanupExpired(now time.Time) {
 			delete(s.expires, key)
 		}
 	}
+}
+
+func acquireDirLock(dir string) (*os.File, error) {
+	lockPath := filepath.Join(dir, lockFileName)
+	lockFile, err := os.OpenFile(lockPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0644)
+	if err != nil {
+		if errors.Is(err, os.ErrExist) {
+			return nil, fmt.Errorf("store dir is already open: %s", dir)
+		}
+		return nil, fmt.Errorf("create store lock: %w", err)
+	}
+	if _, err := lockFile.WriteString(fmt.Sprintf("pid=%d\n", os.Getpid())); err != nil {
+		_ = lockFile.Close()
+		_ = os.Remove(lockPath)
+		return nil, fmt.Errorf("write store lock: %w", err)
+	}
+	if err := lockFile.Sync(); err != nil {
+		_ = lockFile.Close()
+		_ = os.Remove(lockPath)
+		return nil, fmt.Errorf("sync store lock: %w", err)
+	}
+	return lockFile, nil
+}
+
+func releaseDirLock(dir string, lockFile *os.File) error {
+	var closeErr error
+	if lockFile != nil {
+		closeErr = lockFile.Close()
+	}
+	removeErr := os.Remove(filepath.Join(dir, lockFileName))
+	if removeErr != nil && !errors.Is(removeErr, os.ErrNotExist) {
+		if closeErr != nil {
+			return fmt.Errorf("close store lock: %v; remove store lock: %w", closeErr, removeErr)
+		}
+		return fmt.Errorf("remove store lock: %w", removeErr)
+	}
+	return closeErr
 }

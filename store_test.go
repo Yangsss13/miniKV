@@ -71,6 +71,30 @@ func TestStoreRejectsWritesAfterClose(t *testing.T) {
 	}
 }
 
+func TestStoreLocksDataDir(t *testing.T) {
+	dir := t.TempDir()
+
+	store, err := Open(dir)
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+
+	if second, err := Open(dir); err == nil {
+		_ = second.Close()
+		t.Fatal("expected second Open on same dir to fail")
+	}
+
+	if err := store.Close(); err != nil {
+		t.Fatalf("close store: %v", err)
+	}
+
+	reopened, err := Open(dir)
+	if err != nil {
+		t.Fatalf("expected Open after Close to succeed: %v", err)
+	}
+	defer reopened.Close()
+}
+
 func TestStoreSetWithTTL(t *testing.T) {
 	store, err := Open(t.TempDir())
 	if err != nil {
