@@ -11,6 +11,7 @@ MiniKV 是一个基于 Go 实现的轻量级嵌入式 KV 存储组件，定位�
 - 支持 `SetWithTTL` 设置过期 key。
 - 使用 JSON Lines 格式实现 WAL 追加日志。
 - 服务启动时通过 replay WAL 恢复内存状态。
+- 支持手动 Snapshot，启动时先加载 Snapshot，再 replay 后续 WAL。
 - WAL 中记录 TTL 的绝对过期时间 `expire_at`，重启后仍能保持正确过期语义。
 - 支持 `Get` 时惰性删除过期 key。
 - 支持后台定期清理过期 key，清理间隔可配置。
@@ -89,8 +90,9 @@ Sync 刷盘
 ```text
 创建空的 data/expires
 打开 minikv.wal
-将文件指针移动到 WAL 开头
-逐行读取 JSON 记录
+如果存在 minikv.snapshot，先加载 snapshot 里的 data/expires
+从 snapshot 记录的 wal_offset 继续读取 WAL
+如果没有 snapshot，就从 WAL 开头读取
 set：恢复 data 和可选 expire_at
 del：删除 data 和 expires
 将文件指针移动到 WAL 末尾，准备后续追加写
@@ -115,6 +117,24 @@ MiniKV 使用 `expires map[string]time.Time` 保存设置了 TTL 的 key 的绝�
 - 抽样扫描。
 - 最小堆。
 - 时间轮。
+
+## Snapshot
+
+`Snapshot()` 会把当前仍有效的 `data/expires` 写入 `minikv.snapshot`，并记录当前 WAL offset：
+
+```text
+加写锁
+获取当前 WAL offset
+复制当前有效 data/expires
+写入临时 snapshot 文件
+Sync 临时文件
+用临时文件替换旧 snapshot
+释放写锁
+```
+
+Snapshot 只代表某一刻的状态。Snapshot 之后的新写入仍然记录在 WAL 中，因此恢复时需要先加载 snapshot，再 replay `wal_offset` 之后的 WAL。
+
+如果执行 `Compact()` 重写 WAL，旧 snapshot 里的 `wal_offset` 会失效，所以 MiniKV 会删除旧 snapshot，让下一次恢复从 compact 后的新 WAL 开始。
 
 ## WAL Compaction
 
@@ -161,6 +181,7 @@ go test -race ./...
 - TTL 过期。
 - TTL 从 WAL 恢复。
 - 后台定期删除。
+- Snapshot + 后续 WAL 恢复。
 - WAL compaction。
 - 并发 `Set/Get`。
 
@@ -187,7 +208,6 @@ BenchmarkStoreCompact-32       17883733 ns/op   13500 B/op  136 allocs/op
 
 v1.5 是可投递版本，不是项目终点。当前规划内的最终 v2 限定为：
 
-- Snapshot + 增量 WAL：先加载快照，再 replay 快照之后的 WAL，降低启动恢复成本。
 - Batch 批量写入：一组操作作为一个 WAL 记录提交，明确“整批成功或整批失败”的边界。
 - WAL 损坏/半写处理：增加长度或校验信息，允许安全忽略或截断最后一条半写记录。
 - 自动 Compaction：根据 WAL 文件大小或记录数量触发，保留手动触发能力。
@@ -202,6 +222,7 @@ v2 仍不做 LSM Tree、MVCC、Raft 和分布式复制，避免偏离“轻量�
 - WAL 使用 JSON Lines，便于阅读和调试，但不如二进制格式紧凑。
 - 每次写入都调用 `Sync`，提高恢复语义，但写性能较低。
 - 定期删除目前全量扫描 `expires`。
+- Snapshot 需要手动触发，暂未根据 WAL 文件大小或恢复成本自动生成。
 - Compaction 需要手动触发，暂未根据 WAL 文件大小自动触发。
-- 当前 v1.5 尚未实现 Snapshot、Batch、WAL 半写恢复、自动 Compaction、目录独占和 Agent checkpoint 集成；这些属于最终 v2。
+- 当前尚未实现自动 Compaction 和 Agent checkpoint 集成。
 - 最终 v2 仍不实现 LSM Tree、MVCC、Raft 和分布式复制。

@@ -2,6 +2,7 @@ package minikv
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -475,6 +476,114 @@ func TestStoreBatchRejectsInvalidOperation(t *testing.T) {
 
 	if _, ok := store.Get("task:1"); ok {
 		t.Fatal("valid operation in invalid batch should not apply")
+	}
+}
+
+func TestStoreRecoversFromSnapshotAndLaterWAL(t *testing.T) {
+	dir := t.TempDir()
+
+	store, err := Open(dir)
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	if err := store.Set("task:1", "running"); err != nil {
+		t.Fatalf("set task:1: %v", err)
+	}
+	if err := store.Snapshot(); err != nil {
+		t.Fatalf("snapshot: %v", err)
+	}
+	if err := store.Set("task:1", "success"); err != nil {
+		t.Fatalf("set task:1 success: %v", err)
+	}
+	if err := store.Set("task:2", "pending"); err != nil {
+		t.Fatalf("set task:2: %v", err)
+	}
+	if err := store.Close(); err != nil {
+		t.Fatalf("close store: %v", err)
+	}
+
+	reopened, err := Open(dir)
+	if err != nil {
+		t.Fatalf("reopen store: %v", err)
+	}
+	defer reopened.Close()
+
+	if value, ok := reopened.Get("task:1"); !ok || value != "success" {
+		t.Fatalf("get task:1 = %q, %v; want success, true", value, ok)
+	}
+	if value, ok := reopened.Get("task:2"); !ok || value != "pending" {
+		t.Fatalf("get task:2 = %q, %v; want pending, true", value, ok)
+	}
+}
+
+func TestStoreSnapshotPreservesTTL(t *testing.T) {
+	dir := t.TempDir()
+
+	store, err := Open(dir)
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	if err := store.SetWithTTL("task:1", "running", 200*time.Millisecond); err != nil {
+		t.Fatalf("set with ttl: %v", err)
+	}
+	if err := store.Snapshot(); err != nil {
+		t.Fatalf("snapshot: %v", err)
+	}
+	if err := store.Close(); err != nil {
+		t.Fatalf("close store: %v", err)
+	}
+
+	reopened, err := Open(dir)
+	if err != nil {
+		t.Fatalf("reopen store: %v", err)
+	}
+	defer reopened.Close()
+
+	if value, ok := reopened.Get("task:1"); !ok || value != "running" {
+		t.Fatalf("get task:1 = %q, %v; want running, true", value, ok)
+	}
+
+	time.Sleep(250 * time.Millisecond)
+	if _, ok := reopened.Get("task:1"); ok {
+		t.Fatal("expected snapshot ttl key to expire")
+	}
+}
+
+func TestStoreCompactRemovesStaleSnapshot(t *testing.T) {
+	dir := t.TempDir()
+
+	store, err := Open(dir)
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	if err := store.Set("task:1", "running"); err != nil {
+		t.Fatalf("set task:1: %v", err)
+	}
+	if err := store.Snapshot(); err != nil {
+		t.Fatalf("snapshot: %v", err)
+	}
+	if err := store.Set("task:1", "success"); err != nil {
+		t.Fatalf("set task:1 success: %v", err)
+	}
+	if err := store.Compact(); err != nil {
+		t.Fatalf("compact: %v", err)
+	}
+	if err := store.Close(); err != nil {
+		t.Fatalf("close store: %v", err)
+	}
+
+	if _, err := os.Stat(filepath.Join(dir, snapshotFileName)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("snapshot file should be removed after compact, err=%v", err)
+	}
+
+	reopened, err := Open(dir)
+	if err != nil {
+		t.Fatalf("reopen store: %v", err)
+	}
+	defer reopened.Close()
+
+	if value, ok := reopened.Get("task:1"); !ok || value != "success" {
+		t.Fatalf("get task:1 = %q, %v; want success, true", value, ok)
 	}
 }
 

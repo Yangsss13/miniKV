@@ -15,6 +15,8 @@ import (
 
 const walFileName = "minikv.wal"
 const compactFileName = "minikv.wal.compact"
+const snapshotFileName = "minikv.snapshot"
+const snapshotTmpFileName = "minikv.snapshot.tmp"
 const lockFileName = "minikv.lock"
 const defaultCleanupInterval = time.Second
 
@@ -50,18 +52,24 @@ type walEntry struct {
 	Checksum uint32 `json:"checksum"`
 }
 
+type snapshot struct {
+	Data      map[string]string    `json:"data"`
+	Expires   map[string]time.Time `json:"expires,omitempty"`
+	WALOffset int64                `json:"wal_offset"`
+}
+
 // Store is a small embedded key-value store backed by an append-only WAL.
 type Store struct {
-	mu          sync.RWMutex
-	data        map[string]string
-	expires     map[string]time.Time
-	dir         string
-	wal         *os.File
-	lockFile    *os.File
-	closed      bool
+	mu           sync.RWMutex
+	data         map[string]string
+	expires      map[string]time.Time
+	dir          string
+	wal          *os.File
+	lockFile     *os.File
+	closed       bool
 	cleanupEvery time.Duration
-	cleanerStop chan struct{}
-	cleanerDone chan struct{}
+	cleanerStop  chan struct{}
+	cleanerDone  chan struct{}
 }
 
 func Open(dir string) (*Store, error) {
@@ -90,17 +98,24 @@ func OpenWithOptions(dir string, opts Options) (*Store, error) {
 	}
 
 	s := &Store{
-		data:        make(map[string]string),
-		expires:     make(map[string]time.Time),
-		dir:         dir,
-		wal:         wal,
-		lockFile:    lockFile,
+		data:         make(map[string]string),
+		expires:      make(map[string]time.Time),
+		dir:          dir,
+		wal:          wal,
+		lockFile:     lockFile,
 		cleanupEvery: opts.CleanupInterval,
-		cleanerStop: make(chan struct{}),
-		cleanerDone: make(chan struct{}),
+		cleanerStop:  make(chan struct{}),
+		cleanerDone:  make(chan struct{}),
 	}
 
-	if err := s.replay(); err != nil {
+	walOffset, err := s.loadSnapshot()
+	if err != nil {
+		_ = wal.Close()
+		_ = releaseDirLock(dir, lockFile)
+		return nil, err
+	}
+
+	if err := s.replayFrom(walOffset); err != nil {
 		_ = wal.Close()
 		_ = releaseDirLock(dir, lockFile)
 		return nil, err
@@ -313,11 +328,20 @@ func (s *Store) Compact() error {
 		return fmt.Errorf("seek compacted wal end: %w", err)
 	}
 	s.wal = wal
+
+	snapshotPath := filepath.Join(s.dir, snapshotFileName)
+	if err := os.Remove(snapshotPath); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("remove stale snapshot: %w", err)
+	}
 	return nil
 }
 
 func (s *Store) replay() error {
-	if _, err := s.wal.Seek(0, io.SeekStart); err != nil {
+	return s.replayFrom(0)
+}
+
+func (s *Store) replayFrom(startOffset int64) error {
+	if _, err := s.wal.Seek(startOffset, io.SeekStart); err != nil {
 		return fmt.Errorf("seek wal start: %w", err)
 	}
 
@@ -327,7 +351,7 @@ func (s *Store) replay() error {
 	}
 	walSize := stat.Size()
 
-	var offset int64
+	offset := startOffset
 	reader := bufio.NewReader(s.wal)
 	for {
 		lineStart := offset
@@ -389,6 +413,96 @@ func (s *Store) replay() error {
 		}
 	}
 	return nil
+}
+
+func (s *Store) Snapshot() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if s.closed {
+		return errors.New("store is closed")
+	}
+
+	walOffset, err := s.wal.Seek(0, io.SeekCurrent)
+	if err != nil {
+		return fmt.Errorf("get wal offset: %w", err)
+	}
+
+	now := time.Now()
+	snap := snapshot{
+		Data:      make(map[string]string, len(s.data)),
+		Expires:   make(map[string]time.Time, len(s.expires)),
+		WALOffset: walOffset,
+	}
+	for key, value := range s.data {
+		expireAt, hasTTL := s.expires[key]
+		if hasTTL && !now.Before(expireAt) {
+			delete(s.data, key)
+			delete(s.expires, key)
+			continue
+		}
+		snap.Data[key] = value
+		if hasTTL {
+			snap.Expires[key] = expireAt
+		}
+	}
+
+	b, err := json.Marshal(snap)
+	if err != nil {
+		return fmt.Errorf("encode snapshot: %w", err)
+	}
+
+	tmpPath := filepath.Join(s.dir, snapshotTmpFileName)
+	f, err := os.OpenFile(tmpPath, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0644)
+	if err != nil {
+		return fmt.Errorf("open snapshot temp file: %w", err)
+	}
+	if _, err := f.Write(b); err != nil {
+		_ = f.Close()
+		return fmt.Errorf("write snapshot: %w", err)
+	}
+	if err := f.Sync(); err != nil {
+		_ = f.Close()
+		return fmt.Errorf("sync snapshot: %w", err)
+	}
+	if err := f.Close(); err != nil {
+		return fmt.Errorf("close snapshot: %w", err)
+	}
+
+	snapshotPath := filepath.Join(s.dir, snapshotFileName)
+	if err := os.Rename(tmpPath, snapshotPath); err != nil {
+		return fmt.Errorf("replace snapshot: %w", err)
+	}
+	return nil
+}
+
+func (s *Store) loadSnapshot() (int64, error) {
+	snapshotPath := filepath.Join(s.dir, snapshotFileName)
+	b, err := os.ReadFile(snapshotPath)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return 0, nil
+		}
+		return 0, fmt.Errorf("read snapshot: %w", err)
+	}
+
+	var snap snapshot
+	if err := json.Unmarshal(b, &snap); err != nil {
+		return 0, fmt.Errorf("decode snapshot: %w", err)
+	}
+
+	now := time.Now()
+	for key, value := range snap.Data {
+		expireAt, hasTTL := snap.Expires[key]
+		if hasTTL && !now.Before(expireAt) {
+			continue
+		}
+		s.data[key] = value
+		if hasTTL {
+			s.expires[key] = expireAt
+		}
+	}
+	return snap.WALOffset, nil
 }
 
 func bytesTrimRightNewline(b []byte) []byte {
