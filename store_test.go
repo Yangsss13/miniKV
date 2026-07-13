@@ -1,9 +1,11 @@
-package miniKV
+package minikv
 
 import (
+	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -224,6 +226,130 @@ func TestStoreRecoversFromWAL(t *testing.T) {
 	}
 }
 
+func TestStoreTruncatesPartialTailRecord(t *testing.T) {
+	dir := t.TempDir()
+
+	store, err := Open(dir)
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	if err := store.Set("task:1", "running"); err != nil {
+		t.Fatalf("set task:1: %v", err)
+	}
+	if err := store.Close(); err != nil {
+		t.Fatalf("close store: %v", err)
+	}
+
+	walPath := filepath.Join(dir, walFileName)
+	wal, err := os.OpenFile(walPath, os.O_APPEND|os.O_WRONLY, 0644)
+	if err != nil {
+		t.Fatalf("open wal append: %v", err)
+	}
+	if _, err := wal.WriteString(`{"op":"set","key":"task:2"`); err != nil {
+		_ = wal.Close()
+		t.Fatalf("write partial wal: %v", err)
+	}
+	if err := wal.Close(); err != nil {
+		t.Fatalf("close wal: %v", err)
+	}
+
+	reopened, err := Open(dir)
+	if err != nil {
+		t.Fatalf("reopen store: %v", err)
+	}
+	defer reopened.Close()
+
+	if value, ok := reopened.Get("task:1"); !ok || value != "running" {
+		t.Fatalf("get task:1 = %q, %v; want running, true", value, ok)
+	}
+	if _, ok := reopened.Get("task:2"); ok {
+		t.Fatal("partial tail record should be ignored")
+	}
+
+	content, err := os.ReadFile(walPath)
+	if err != nil {
+		t.Fatalf("read wal: %v", err)
+	}
+	if strings.Contains(string(content), `"task:2"`) {
+		t.Fatal("expected partial tail record to be truncated")
+	}
+}
+
+func TestStoreRejectsCorruptMiddleRecord(t *testing.T) {
+	dir := t.TempDir()
+
+	store, err := Open(dir)
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	if err := store.Set("task:1", "running"); err != nil {
+		t.Fatalf("set task:1: %v", err)
+	}
+	if err := store.Set("task:2", "success"); err != nil {
+		t.Fatalf("set task:2: %v", err)
+	}
+	if err := store.Close(); err != nil {
+		t.Fatalf("close store: %v", err)
+	}
+
+	walPath := filepath.Join(dir, walFileName)
+	lines := strings.Split(strings.TrimRight(string(mustReadFile(t, walPath)), "\n"), "\n")
+	if len(lines) < 2 {
+		t.Fatalf("expected at least 2 wal records, got %d", len(lines))
+	}
+	lines[0] = `{"op":"set","key":"task:1"`
+	if err := os.WriteFile(walPath, []byte(strings.Join(lines, "\n")+"\n"), 0644); err != nil {
+		t.Fatalf("write corrupt wal: %v", err)
+	}
+
+	if reopened, err := Open(dir); err == nil {
+		_ = reopened.Close()
+		t.Fatal("expected corrupt middle record to fail recovery")
+	}
+}
+
+func TestStoreRejectsChecksumMismatch(t *testing.T) {
+	dir := t.TempDir()
+
+	store, err := Open(dir)
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	if err := store.Set("task:1", "running"); err != nil {
+		t.Fatalf("set task:1: %v", err)
+	}
+	if err := store.Set("task:2", "success"); err != nil {
+		t.Fatalf("set task:2: %v", err)
+	}
+	if err := store.Close(); err != nil {
+		t.Fatalf("close store: %v", err)
+	}
+
+	walPath := filepath.Join(dir, walFileName)
+	lines := strings.Split(strings.TrimRight(string(mustReadFile(t, walPath)), "\n"), "\n")
+	if len(lines) < 2 {
+		t.Fatalf("expected at least 2 wal records, got %d", len(lines))
+	}
+	var entry walEntry
+	if err := json.Unmarshal([]byte(lines[0]), &entry); err != nil {
+		t.Fatalf("decode wal entry: %v", err)
+	}
+	entry.Checksum++
+	corruptLine, err := json.Marshal(entry)
+	if err != nil {
+		t.Fatalf("encode corrupt wal entry: %v", err)
+	}
+	lines[0] = string(corruptLine)
+	if err := os.WriteFile(walPath, []byte(strings.Join(lines, "\n")+"\n"), 0644); err != nil {
+		t.Fatalf("write corrupt wal: %v", err)
+	}
+
+	if reopened, err := Open(dir); err == nil {
+		_ = reopened.Close()
+		t.Fatal("expected checksum mismatch to fail recovery")
+	}
+}
+
 func TestStoreRecoversTTLFromWAL(t *testing.T) {
 	dir := t.TempDir()
 
@@ -282,6 +408,73 @@ func TestStoreDoesNotRecoverExpiredTTL(t *testing.T) {
 
 	if _, ok := reopened.Get("task:1"); ok {
 		t.Fatal("expired ttl key should not recover")
+	}
+}
+
+func TestStoreBatchAppliesOperationsAtomically(t *testing.T) {
+	dir := t.TempDir()
+
+	store, err := Open(dir)
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	if err := store.Set("old", "value"); err != nil {
+		t.Fatalf("set old: %v", err)
+	}
+
+	if err := store.Batch([]BatchOp{
+		{Op: BatchSet, Key: "task:1", Value: "running"},
+		{Op: BatchSet, Key: "task:2", Value: "pending"},
+		{Op: BatchDelete, Key: "old"},
+		{Op: BatchSetTTL, Key: "task:3", Value: "temporary", TTL: 200 * time.Millisecond},
+	}); err != nil {
+		t.Fatalf("batch: %v", err)
+	}
+	if err := store.Close(); err != nil {
+		t.Fatalf("close store: %v", err)
+	}
+
+	reopened, err := Open(dir)
+	if err != nil {
+		t.Fatalf("reopen store: %v", err)
+	}
+	defer reopened.Close()
+
+	if value, ok := reopened.Get("task:1"); !ok || value != "running" {
+		t.Fatalf("get task:1 = %q, %v; want running, true", value, ok)
+	}
+	if value, ok := reopened.Get("task:2"); !ok || value != "pending" {
+		t.Fatalf("get task:2 = %q, %v; want pending, true", value, ok)
+	}
+	if _, ok := reopened.Get("old"); ok {
+		t.Fatal("old key should be deleted")
+	}
+	if value, ok := reopened.Get("task:3"); !ok || value != "temporary" {
+		t.Fatalf("get task:3 = %q, %v; want temporary, true", value, ok)
+	}
+
+	time.Sleep(250 * time.Millisecond)
+	if _, ok := reopened.Get("task:3"); ok {
+		t.Fatal("expected batch ttl key to expire")
+	}
+}
+
+func TestStoreBatchRejectsInvalidOperation(t *testing.T) {
+	store, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	defer store.Close()
+
+	if err := store.Batch([]BatchOp{
+		{Op: BatchSet, Key: "task:1", Value: "running"},
+		{Op: BatchSet, Key: "", Value: "invalid"},
+	}); err == nil {
+		t.Fatal("expected invalid batch to fail")
+	}
+
+	if _, ok := store.Get("task:1"); ok {
+		t.Fatal("valid operation in invalid batch should not apply")
 	}
 }
 
@@ -374,6 +567,15 @@ func TestStoreCompactPreservesTTL(t *testing.T) {
 	if _, ok := reopened.Get("task:1"); ok {
 		t.Fatal("expected compacted ttl key to expire")
 	}
+}
+
+func mustReadFile(t *testing.T, path string) []byte {
+	t.Helper()
+	b, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read file %s: %v", path, err)
+	}
+	return b
 }
 
 func TestStoreConcurrentSetGet(t *testing.T) {

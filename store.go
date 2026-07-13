@@ -1,10 +1,11 @@
-package miniKV
+package minikv
 
 import (
 	"bufio"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"hash/crc32"
 	"io"
 	"os"
 	"path/filepath"
@@ -12,16 +13,44 @@ import (
 	"time"
 )
 
-const walFileName = "miniKV.wal"
-const compactFileName = "miniKV.wal.compact"
-const lockFileName = "miniKV.lock"
+const walFileName = "minikv.wal"
+const compactFileName = "minikv.wal.compact"
+const lockFileName = "minikv.lock"
 const defaultCleanupInterval = time.Second
+
+const (
+	BatchSet    = "set"
+	BatchDelete = "del"
+	BatchSetTTL = "set_ttl"
+)
+
+var errWALChecksumMismatch = errors.New("wal checksum mismatch")
 
 type Options struct {
 	CleanupInterval time.Duration
 }
 
-// Store 是一款轻量级嵌入式键值存储，底层采用仅追加式预写日志（WAL）实现
+type BatchOp struct {
+	Op    string
+	Key   string
+	Value string
+	TTL   time.Duration
+}
+
+type record struct {
+	Op       string    `json:"op"`
+	Key      string    `json:"key"`
+	Value    string    `json:"value,omitempty"`
+	ExpireAt time.Time `json:"expire_at,omitempty"`
+	Items    []record  `json:"items,omitempty"`
+}
+
+type walEntry struct {
+	Record   record `json:"record"`
+	Checksum uint32 `json:"checksum"`
+}
+
+// Store is a small embedded key-value store backed by an append-only WAL.
 type Store struct {
 	mu          sync.RWMutex
 	data        map[string]string
@@ -33,13 +62,6 @@ type Store struct {
 	cleanupEvery time.Duration
 	cleanerStop chan struct{}
 	cleanerDone chan struct{}
-}
-
-type record struct {
-	Op       string    `json:"op"`
-	Key      string    `json:"key"`
-	Value    string    `json:"value,omitempty"`
-	ExpireAt time.Time `json:"expire_at,omitempty"`
 }
 
 func Open(dir string) (*Store, error) {
@@ -131,6 +153,49 @@ func (s *Store) SetWithTTL(key string, value string, ttl time.Duration) error {
 	return nil
 }
 
+func (s *Store) Batch(ops []BatchOp) error {
+	if len(ops) == 0 {
+		return nil
+	}
+
+	items := make([]record, 0, len(ops))
+	now := time.Now()
+	for _, op := range ops {
+		if op.Key == "" {
+			return errors.New("key is empty")
+		}
+		switch op.Op {
+		case BatchSet:
+			items = append(items, record{Op: "set", Key: op.Key, Value: op.Value})
+		case BatchDelete:
+			items = append(items, record{Op: "del", Key: op.Key})
+		case BatchSetTTL:
+			if op.TTL <= 0 {
+				return errors.New("ttl must be positive")
+			}
+			items = append(items, record{
+				Op:       "set",
+				Key:      op.Key,
+				Value:    op.Value,
+				ExpireAt: now.Add(op.TTL),
+			})
+		default:
+			return fmt.Errorf("unknown batch op %q", op.Op)
+		}
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if err := s.append(record{Op: "batch", Items: items}); err != nil {
+		return err
+	}
+	for _, item := range items {
+		s.applyRecord(item)
+	}
+	return nil
+}
+
 func (s *Store) Get(key string) (string, bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -200,7 +265,6 @@ func (s *Store) Compact() error {
 		return fmt.Errorf("open compact wal: %w", err)
 	}
 
-	encoder := json.NewEncoder(compactFile)
 	for key, value := range s.data {
 		expireAt, hasTTL := s.expires[key]
 		if hasTTL && !now.Before(expireAt) {
@@ -213,7 +277,12 @@ func (s *Store) Compact() error {
 		if hasTTL {
 			r.ExpireAt = expireAt
 		}
-		if err := encoder.Encode(r); err != nil {
+		b, err := encodeWALEntry(r)
+		if err != nil {
+			_ = compactFile.Close()
+			return fmt.Errorf("encode compact wal: %w", err)
+		}
+		if _, err := compactFile.Write(append(b, '\n')); err != nil {
 			_ = compactFile.Close()
 			return fmt.Errorf("write compact wal: %w", err)
 		}
@@ -252,36 +321,104 @@ func (s *Store) replay() error {
 		return fmt.Errorf("seek wal start: %w", err)
 	}
 
-	scanner := bufio.NewScanner(s.wal)
-	for scanner.Scan() {
-		var r record
-		if err := json.Unmarshal(scanner.Bytes(), &r); err != nil {
+	stat, err := s.wal.Stat()
+	if err != nil {
+		return fmt.Errorf("stat wal: %w", err)
+	}
+	walSize := stat.Size()
+
+	var offset int64
+	reader := bufio.NewReader(s.wal)
+	for {
+		lineStart := offset
+		line, err := reader.ReadBytes('\n')
+		if len(line) == 0 && errors.Is(err, io.EOF) {
+			break
+		}
+		offset += int64(len(line))
+		completeLine := len(line) > 0 && line[len(line)-1] == '\n'
+		if !completeLine && errors.Is(err, io.EOF) {
+			if err := s.wal.Truncate(lineStart); err != nil {
+				return fmt.Errorf("truncate partial wal record: %w", err)
+			}
+			if _, err := s.wal.Seek(lineStart, io.SeekStart); err != nil {
+				return fmt.Errorf("seek truncated wal: %w", err)
+			}
+			break
+		}
+		if err != nil && !errors.Is(err, io.EOF) {
+			return fmt.Errorf("read wal: %w", err)
+		}
+
+		line = bytesTrimRightNewline(line)
+		r, err := decodeWALRecord(line)
+		if err != nil {
+			if errors.Is(err, errWALChecksumMismatch) {
+				return fmt.Errorf("decode wal record: %w", err)
+			}
+			if offset >= walSize {
+				if err := s.wal.Truncate(lineStart); err != nil {
+					return fmt.Errorf("truncate partial wal record: %w", err)
+				}
+				if _, err := s.wal.Seek(lineStart, io.SeekStart); err != nil {
+					return fmt.Errorf("seek truncated wal: %w", err)
+				}
+				break
+			}
 			return fmt.Errorf("decode wal record: %w", err)
 		}
 		switch r.Op {
 		case "set":
-			if !r.ExpireAt.IsZero() && !time.Now().Before(r.ExpireAt) {
-				delete(s.data, r.Key)
-				delete(s.expires, r.Key)
-				continue
-			}
-			s.data[r.Key] = r.Value
-			if r.ExpireAt.IsZero() {
-				delete(s.expires, r.Key)
-			} else {
-				s.expires[r.Key] = r.ExpireAt
+			s.applyRecord(r)
+		case "batch":
+			for _, item := range r.Items {
+				switch item.Op {
+				case "set", "del":
+					s.applyRecord(item)
+				default:
+					return fmt.Errorf("unknown batch wal op %q", item.Op)
+				}
 			}
 		case "del":
-			delete(s.data, r.Key)
-			delete(s.expires, r.Key)
+			s.applyRecord(r)
 		default:
 			return fmt.Errorf("unknown wal op %q", r.Op)
 		}
-	}
-	if err := scanner.Err(); err != nil {
-		return fmt.Errorf("scan wal: %w", err)
+		if errors.Is(err, io.EOF) {
+			break
+		}
 	}
 	return nil
+}
+
+func bytesTrimRightNewline(b []byte) []byte {
+	if len(b) > 0 && b[len(b)-1] == '\n' {
+		b = b[:len(b)-1]
+	}
+	if len(b) > 0 && b[len(b)-1] == '\r' {
+		b = b[:len(b)-1]
+	}
+	return b
+}
+
+func (s *Store) applyRecord(r record) {
+	switch r.Op {
+	case "set":
+		if !r.ExpireAt.IsZero() && !time.Now().Before(r.ExpireAt) {
+			delete(s.data, r.Key)
+			delete(s.expires, r.Key)
+			return
+		}
+		s.data[r.Key] = r.Value
+		if r.ExpireAt.IsZero() {
+			delete(s.expires, r.Key)
+		} else {
+			s.expires[r.Key] = r.ExpireAt
+		}
+	case "del":
+		delete(s.data, r.Key)
+		delete(s.expires, r.Key)
+	}
 }
 
 func (s *Store) append(r record) error {
@@ -289,7 +426,7 @@ func (s *Store) append(r record) error {
 		return errors.New("store is closed")
 	}
 
-	b, err := json.Marshal(r)
+	b, err := encodeWALEntry(r)
 	if err != nil {
 		return fmt.Errorf("encode wal record: %w", err)
 	}
@@ -300,6 +437,37 @@ func (s *Store) append(r record) error {
 		return fmt.Errorf("sync wal: %w", err)
 	}
 	return nil
+}
+
+func encodeWALEntry(r record) ([]byte, error) {
+	payload, err := json.Marshal(r)
+	if err != nil {
+		return nil, err
+	}
+	return json.Marshal(walEntry{
+		Record:   r,
+		Checksum: crc32.ChecksumIEEE(payload),
+	})
+}
+
+func decodeWALRecord(line []byte) (record, error) {
+	var entry walEntry
+	if err := json.Unmarshal(line, &entry); err == nil && (entry.Record.Op != "" || entry.Checksum != 0) {
+		payload, err := json.Marshal(entry.Record)
+		if err != nil {
+			return record{}, err
+		}
+		if crc32.ChecksumIEEE(payload) != entry.Checksum {
+			return record{}, errWALChecksumMismatch
+		}
+		return entry.Record, nil
+	}
+
+	var r record
+	if err := json.Unmarshal(line, &r); err != nil {
+		return record{}, err
+	}
+	return r, nil
 }
 
 func (s *Store) runCleaner() {

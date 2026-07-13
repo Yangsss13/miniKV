@@ -1,4 +1,4 @@
-package miniKV
+package minikv
 
 import (
 	"fmt"

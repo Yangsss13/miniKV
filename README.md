@@ -1,6 +1,6 @@
 # MiniKV
 
-MiniKV 是一个基于 Go 实现的轻量级嵌入式 KV 存储组件，定位是 MiniKVX-Agent 的底层运行状态存储，同时也可以作为独立技术项目展示。
+MiniKV 是一个基于 Go 实现的轻量级嵌入式 KV 存储组件，定位是 MiniKVX-Agent 的底层运行状态存储，同时也可以作为独立组件使用。
 
 它不是数据库内核项目，也不主打“高性能分布式存储”。当前目标是小而完整：能跑、能测、能讲清楚 WAL、恢复、并发安全、TTL 过期删除和 WAL 压缩。
 
@@ -183,10 +183,25 @@ BenchmarkStoreCompact-32       17883733 ns/op   13500 B/op  136 allocs/op
 
 `Set` 和 `SetWithTTL` 每次都会写 WAL 并调用 `Sync` 刷盘，所以写入明显慢于 `Get`。这是当前版本为了恢复可靠性做出的取舍。
 
+## 最终 v2 规划
+
+v1.5 是可投递版本，不是项目终点。当前规划内的最终 v2 限定为：
+
+- Snapshot + 增量 WAL：先加载快照，再 replay 快照之后的 WAL，降低启动恢复成本。
+- Batch 批量写入：一组操作作为一个 WAL 记录提交，明确“整批成功或整批失败”的边界。
+- WAL 损坏/半写处理：增加长度或校验信息，允许安全忽略或截断最后一条半写记录。
+- 自动 Compaction：根据 WAL 文件大小或记录数量触发，保留手动触发能力。
+- 目录独占：避免两个 Store 同时打开同一个数据目录造成 WAL 竞争。
+- Agent 集成：为 MiniKVX-Agent 保存 `checkpoint:task:{id}` 和 runtime state。
+- v2 Benchmark：比较普通写、Batch、Snapshot 恢复和 WAL 全量 replay。
+
+v2 仍不做 LSM Tree、MVCC、Raft 和分布式复制，避免偏离“轻量嵌入式状态存储”的定位。
+
 ## 当前限制
 
 - WAL 使用 JSON Lines，便于阅读和调试，但不如二进制格式紧凑。
 - 每次写入都调用 `Sync`，提高恢复语义，但写性能较低。
 - 定期删除目前全量扫描 `expires`。
 - Compaction 需要手动触发，暂未根据 WAL 文件大小自动触发。
-- 当前不实现 LSM Tree、MVCC、Raft、分布式复制和 Snapshot。
+- 当前 v1.5 尚未实现 Snapshot、Batch、WAL 半写恢复、自动 Compaction、目录独占和 Agent checkpoint 集成；这些属于最终 v2。
+- 最终 v2 仍不实现 LSM Tree、MVCC、Raft 和分布式复制。
