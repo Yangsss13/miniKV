@@ -714,6 +714,55 @@ func TestStoreAutoCompactsWhenWALExceedsThreshold(t *testing.T) {
 	}
 }
 
+func TestStoreCanPersistAgentCheckpoint(t *testing.T) {
+	dir := t.TempDir()
+
+	type checkpoint struct {
+		TaskID      string `json:"task_id"`
+		CurrentStep int    `json:"current_step"`
+		Status      string `json:"status"`
+	}
+
+	store, err := Open(dir)
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+
+	cp := checkpoint{
+		TaskID:      "task:42",
+		CurrentStep: 2,
+		Status:      "running",
+	}
+	b, err := json.Marshal(cp)
+	if err != nil {
+		t.Fatalf("encode checkpoint: %v", err)
+	}
+	if err := store.Set("checkpoint:task:42", string(b)); err != nil {
+		t.Fatalf("set checkpoint: %v", err)
+	}
+	if err := store.Close(); err != nil {
+		t.Fatalf("close store: %v", err)
+	}
+
+	reopened, err := Open(dir)
+	if err != nil {
+		t.Fatalf("reopen store: %v", err)
+	}
+	defer reopened.Close()
+
+	value, ok := reopened.Get("checkpoint:task:42")
+	if !ok {
+		t.Fatal("expected checkpoint to recover")
+	}
+	var recovered checkpoint
+	if err := json.Unmarshal([]byte(value), &recovered); err != nil {
+		t.Fatalf("decode checkpoint: %v", err)
+	}
+	if recovered != cp {
+		t.Fatalf("checkpoint = %+v, want %+v", recovered, cp)
+	}
+}
+
 func mustReadFile(t *testing.T, path string) []byte {
 	t.Helper()
 	b, err := os.ReadFile(path)

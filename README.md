@@ -19,6 +19,7 @@ MiniKV 是一个基于 Go 实现的轻量级嵌入式 KV 存储组件，定位�
 - 支持按 WAL 文件大小自动触发 compaction。
 - 使用 `sync.RWMutex` 保证并发访问安全。
 - 提供单元测试、race 检测和基础 benchmark。
+- 可用于保存 Agent / Workflow 的运行时 checkpoint。
 
 ## 基本用法
 
@@ -209,6 +210,16 @@ BenchmarkStoreCompact-32       17883733 ns/op   13500 B/op  136 allocs/op
 
 `Set` 和 `SetWithTTL` 每次都会写 WAL 并调用 `Sync` 刷盘，所以写入明显慢于 `Get`。这是当前版本为了恢复可靠性做出的取舍。
 
+## Agent Checkpoint 示例
+
+MiniKV 可以用来保存任务执行过程中的轻量运行时状态。例如 Agent 执行任务时，可以用任务 ID 作为 key 保存当前步骤：
+
+```text
+checkpoint:task:42 -> {"task_id":"task:42","current_step":2,"status":"running"}
+```
+
+服务重启后重新 `Open` MiniKV，即可读取 checkpoint，判断任务恢复时应该从哪个步骤继续。MySQL 仍然保存任务、步骤、日志等业务事实，MiniKV 只保存运行时恢复所需的小状态。
+
 ## 最终 v2 规划
 
 v1.5 是可投递版本，不是项目终点。当前规划内的最终 v2 限定为：
@@ -216,7 +227,7 @@ v1.5 是可投递版本，不是项目终点。当前规划内的最终 v2 限�
 - Batch 批量写入：一组操作作为一个 WAL 记录提交，明确“整批成功或整批失败”的边界。
 - WAL 损坏/半写处理：增加长度或校验信息，允许安全忽略或截断最后一条半写记录。
 - 目录独占：避免两个 Store 同时打开同一个数据目录造成 WAL 竞争。
-- Agent 集成：为 MiniKVX-Agent 保存 `checkpoint:task:{id}` 和 runtime state。
+- Agent 集成：为 MiniKVX-Agent 保存 `checkpoint:task:{id}` 和 runtime state，并在主业务项目中接入真实执行流程。
 - v2 Benchmark：比较普通写、Batch、Snapshot 恢复和 WAL 全量 replay。
 
 v2 仍不做 LSM Tree、MVCC、Raft 和分布式复制，避免偏离“轻量嵌入式状态存储”的定位。
@@ -227,5 +238,5 @@ v2 仍不做 LSM Tree、MVCC、Raft 和分布式复制，避免偏离“轻量�
 - 每次写入都调用 `Sync`，提高恢复语义，但写性能较低。
 - 定期删除目前全量扫描 `expires`。
 - Snapshot 需要手动触发，暂未根据 WAL 文件大小或恢复成本自动生成。
-- 当前尚未实现 Agent checkpoint 集成。
+- 当前已提供 Agent checkpoint 存储示例，尚未在 MiniKVX-Agent 主流程中接入真实恢复逻辑。
 - 最终 v2 仍不实现 LSM Tree、MVCC、Raft 和分布式复制。
