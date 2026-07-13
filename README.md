@@ -16,6 +16,7 @@ MiniKV 是一个基于 Go 实现的轻量级嵌入式 KV 存储组件，定位�
 - 支持 `Get` 时惰性删除过期 key。
 - 支持后台定期清理过期 key，清理间隔可配置。
 - 支持手动 WAL compaction，解决日志文件持续增长问题。
+- 支持按 WAL 文件大小自动触发 compaction。
 - 使用 `sync.RWMutex` 保证并发访问安全。
 - 提供单元测试、race 检测和基础 benchmark。
 
@@ -53,6 +54,7 @@ store.SetWithTTL("task:2", "pending", 10*time.Second)
 ```go
 store, err := minikv.OpenWithOptions("./data", minikv.Options{
     CleanupInterval: time.Minute,
+    AutoCompactMinBytes: 64 * 1024 * 1024,
 })
 ```
 
@@ -158,6 +160,8 @@ Compaction 后的新 WAL 表示的是“当前仍然有效的最终状态”，�
 
 Compaction 必须持有写锁，因为它需要基于 `data/expires` 生成一个一致的状态快照。如果同时发生 `Set`、`Delete`、惰性删除或后台 cleaner 删除，新 WAL 就可能和真实状态不一致。
 
+如果设置了 `Options.AutoCompactMinBytes`，MiniKV 会在 `Set`、`SetWithTTL`、`Delete` 或 `Batch` 成功后检查 WAL 文件大小，超过阈值时自动触发 `Compact()`。阈值小于等于 0 表示关闭自动 compaction。
+
 ## 测试
 
 运行单元测试：
@@ -183,6 +187,7 @@ go test -race ./...
 - 后台定期删除。
 - Snapshot + 后续 WAL 恢复。
 - WAL compaction。
+- 自动 compaction。
 - 并发 `Set/Get`。
 
 ## Benchmark
@@ -210,7 +215,6 @@ v1.5 是可投递版本，不是项目终点。当前规划内的最终 v2 限�
 
 - Batch 批量写入：一组操作作为一个 WAL 记录提交，明确“整批成功或整批失败”的边界。
 - WAL 损坏/半写处理：增加长度或校验信息，允许安全忽略或截断最后一条半写记录。
-- 自动 Compaction：根据 WAL 文件大小或记录数量触发，保留手动触发能力。
 - 目录独占：避免两个 Store 同时打开同一个数据目录造成 WAL 竞争。
 - Agent 集成：为 MiniKVX-Agent 保存 `checkpoint:task:{id}` 和 runtime state。
 - v2 Benchmark：比较普通写、Batch、Snapshot 恢复和 WAL 全量 replay。
@@ -223,6 +227,5 @@ v2 仍不做 LSM Tree、MVCC、Raft 和分布式复制，避免偏离“轻量�
 - 每次写入都调用 `Sync`，提高恢复语义，但写性能较低。
 - 定期删除目前全量扫描 `expires`。
 - Snapshot 需要手动触发，暂未根据 WAL 文件大小或恢复成本自动生成。
-- Compaction 需要手动触发，暂未根据 WAL 文件大小自动触发。
-- 当前尚未实现自动 Compaction 和 Agent checkpoint 集成。
+- 当前尚未实现 Agent checkpoint 集成。
 - 最终 v2 仍不实现 LSM Tree、MVCC、Raft 和分布式复制。

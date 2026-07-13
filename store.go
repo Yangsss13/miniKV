@@ -29,7 +29,8 @@ const (
 var errWALChecksumMismatch = errors.New("wal checksum mismatch")
 
 type Options struct {
-	CleanupInterval time.Duration
+	CleanupInterval     time.Duration
+	AutoCompactMinBytes int64
 }
 
 type BatchOp struct {
@@ -68,6 +69,7 @@ type Store struct {
 	lockFile     *os.File
 	closed       bool
 	cleanupEvery time.Duration
+	autoCompact  int64
 	cleanerStop  chan struct{}
 	cleanerDone  chan struct{}
 }
@@ -104,6 +106,7 @@ func OpenWithOptions(dir string, opts Options) (*Store, error) {
 		wal:          wal,
 		lockFile:     lockFile,
 		cleanupEvery: opts.CleanupInterval,
+		autoCompact:  opts.AutoCompactMinBytes,
 		cleanerStop:  make(chan struct{}),
 		cleanerDone:  make(chan struct{}),
 	}
@@ -138,14 +141,14 @@ func (s *Store) Set(key string, value string) error {
 	}
 
 	s.mu.Lock()
-	defer s.mu.Unlock()
-
 	if err := s.append(record{Op: "set", Key: key, Value: value}); err != nil {
+		s.mu.Unlock()
 		return err
 	}
 	s.data[key] = value
 	delete(s.expires, key)
-	return nil
+	s.mu.Unlock()
+	return s.maybeAutoCompact()
 }
 
 func (s *Store) SetWithTTL(key string, value string, ttl time.Duration) error {
@@ -156,16 +159,16 @@ func (s *Store) SetWithTTL(key string, value string, ttl time.Duration) error {
 		return errors.New("ttl must be positive")
 	}
 
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
 	expireAt := time.Now().Add(ttl)
+	s.mu.Lock()
 	if err := s.append(record{Op: "set", Key: key, Value: value, ExpireAt: expireAt}); err != nil {
+		s.mu.Unlock()
 		return err
 	}
 	s.data[key] = value
 	s.expires[key] = expireAt
-	return nil
+	s.mu.Unlock()
+	return s.maybeAutoCompact()
 }
 
 func (s *Store) Batch(ops []BatchOp) error {
@@ -200,15 +203,16 @@ func (s *Store) Batch(ops []BatchOp) error {
 	}
 
 	s.mu.Lock()
-	defer s.mu.Unlock()
 
 	if err := s.append(record{Op: "batch", Items: items}); err != nil {
+		s.mu.Unlock()
 		return err
 	}
 	for _, item := range items {
 		s.applyRecord(item)
 	}
-	return nil
+	s.mu.Unlock()
+	return s.maybeAutoCompact()
 }
 
 func (s *Store) Get(key string) (string, bool) {
@@ -233,14 +237,15 @@ func (s *Store) Delete(key string) error {
 	}
 
 	s.mu.Lock()
-	defer s.mu.Unlock()
 
 	if err := s.append(record{Op: "del", Key: key}); err != nil {
+		s.mu.Unlock()
 		return err
 	}
 	delete(s.data, key)
 	delete(s.expires, key)
-	return nil
+	s.mu.Unlock()
+	return s.maybeAutoCompact()
 }
 
 func (s *Store) Close() error {
@@ -551,6 +556,27 @@ func (s *Store) append(r record) error {
 		return fmt.Errorf("sync wal: %w", err)
 	}
 	return nil
+}
+
+func (s *Store) maybeAutoCompact() error {
+	if s.autoCompact <= 0 {
+		return nil
+	}
+
+	s.mu.RLock()
+	if s.closed {
+		s.mu.RUnlock()
+		return errors.New("store is closed")
+	}
+	stat, err := s.wal.Stat()
+	s.mu.RUnlock()
+	if err != nil {
+		return fmt.Errorf("stat wal for auto compact: %w", err)
+	}
+	if stat.Size() < s.autoCompact {
+		return nil
+	}
+	return s.Compact()
 }
 
 func encodeWALEntry(r record) ([]byte, error) {

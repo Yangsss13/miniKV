@@ -678,6 +678,42 @@ func TestStoreCompactPreservesTTL(t *testing.T) {
 	}
 }
 
+func TestStoreAutoCompactsWhenWALExceedsThreshold(t *testing.T) {
+	dir := t.TempDir()
+
+	store, err := OpenWithOptions(dir, Options{
+		AutoCompactMinBytes: 1,
+	})
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+
+	for i := 0; i < 5; i++ {
+		if err := store.Set("task:1", fmt.Sprintf("value:%d", i)); err != nil {
+			t.Fatalf("set task:1: %v", err)
+		}
+	}
+
+	if err := store.Close(); err != nil {
+		t.Fatalf("close store: %v", err)
+	}
+
+	content := string(mustReadFile(t, filepath.Join(dir, walFileName)))
+	if got := strings.Count(strings.TrimSpace(content), "\n") + 1; got != 1 {
+		t.Fatalf("compacted wal records = %d, want 1", got)
+	}
+
+	reopened, err := Open(dir)
+	if err != nil {
+		t.Fatalf("reopen store: %v", err)
+	}
+	defer reopened.Close()
+
+	if value, ok := reopened.Get("task:1"); !ok || value != "value:4" {
+		t.Fatalf("get task:1 = %q, %v; want value:4, true", value, ok)
+	}
+}
+
 func mustReadFile(t *testing.T, path string) []byte {
 	t.Helper()
 	b, err := os.ReadFile(path)
