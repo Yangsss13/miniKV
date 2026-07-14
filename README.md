@@ -1,6 +1,6 @@
 # MiniKV
 
-MiniKV 是一个基于 Go 实现的轻量级嵌入式 KV 存储组件，定位是 MiniKVX-Agent 的底层运行状态存储，同时也可以作为独立组件使用。
+MiniKV 是一个基于 Go 实现的轻量级嵌入式 KV 存储组件，定位是 FlowPilot 的底层运行状态存储，同时也可以作为独立组件使用。
 
 它不是数据库内核项目，也不主打“高性能分布式存储”。当前目标是小而完整：能跑、能测、能讲清楚 WAL、恢复、并发安全、TTL 过期删除和 WAL 压缩。
 
@@ -227,7 +227,7 @@ v1.5 是可投递版本，不是项目终点。当前规划内的最终 v2 限�
 - Batch 批量写入：一组操作作为一个 WAL 记录提交，明确“整批成功或整批失败”的边界。
 - WAL 损坏/半写处理：增加长度或校验信息，允许安全忽略或截断最后一条半写记录。
 - 目录独占：避免两个 Store 同时打开同一个数据目录造成 WAL 竞争。
-- Agent 集成：为 MiniKVX-Agent 保存 `checkpoint:task:{id}` 和 runtime state，并在主业务项目中接入真实执行流程。
+- Agent 集成：为 FlowPilot 保存 `checkpoint:task:{id}` 和 runtime state，并在主业务项目中接入真实执行流程。
 - v2 Benchmark：比较普通写、Batch、Snapshot 恢复和 WAL 全量 replay。
 
 v2 仍不做 LSM Tree、MVCC、Raft 和分布式复制，避免偏离“轻量嵌入式状态存储”的定位。
@@ -238,5 +238,5 @@ v2 仍不做 LSM Tree、MVCC、Raft 和分布式复制，避免偏离“轻量�
 - 每次写入都调用 `Sync`，提高恢复语义，但写性能较低。
 - 定期删除目前全量扫描 `expires`。
 - Snapshot 需要手动触发，暂未根据 WAL 文件大小或恢复成本自动生成。
-- 当前已提供 Agent checkpoint 存储示例，尚未在 MiniKVX-Agent 主流程中接入真实恢复逻辑。
+- 当前已提供 Agent checkpoint 存储示例，尚未在 FlowPilot 主流程中接入真实恢复逻辑。
 - 最终 v2 仍不实现 LSM Tree、MVCC、Raft 和分布式复制。
