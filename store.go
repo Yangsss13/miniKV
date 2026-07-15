@@ -640,37 +640,51 @@ func (s *Store) cleanupExpired(now time.Time) {
 
 func acquireDirLock(dir string) (*os.File, error) {
 	lockPath := filepath.Join(dir, lockFileName)
-	lockFile, err := os.OpenFile(lockPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0644)
+	lockFile, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, 0644)
 	if err != nil {
-		if errors.Is(err, os.ErrExist) {
+		return nil, fmt.Errorf("open store lock: %w", err)
+	}
+	if err := lockExclusive(lockFile); err != nil {
+		_ = lockFile.Close()
+		if errors.Is(err, errFileLocked) {
 			return nil, fmt.Errorf("store dir is already open: %s", dir)
 		}
-		return nil, fmt.Errorf("create store lock: %w", err)
+		return nil, fmt.Errorf("lock store dir: %w", err)
+	}
+	if err := lockFile.Truncate(0); err != nil {
+		_ = unlockExclusive(lockFile)
+		_ = lockFile.Close()
+		return nil, fmt.Errorf("truncate store lock: %w", err)
+	}
+	if _, err := lockFile.Seek(0, io.SeekStart); err != nil {
+		_ = unlockExclusive(lockFile)
+		_ = lockFile.Close()
+		return nil, fmt.Errorf("seek store lock: %w", err)
 	}
 	if _, err := lockFile.WriteString(fmt.Sprintf("pid=%d\n", os.Getpid())); err != nil {
+		_ = unlockExclusive(lockFile)
 		_ = lockFile.Close()
-		_ = os.Remove(lockPath)
 		return nil, fmt.Errorf("write store lock: %w", err)
 	}
 	if err := lockFile.Sync(); err != nil {
+		_ = unlockExclusive(lockFile)
 		_ = lockFile.Close()
-		_ = os.Remove(lockPath)
 		return nil, fmt.Errorf("sync store lock: %w", err)
 	}
 	return lockFile, nil
 }
 
-func releaseDirLock(dir string, lockFile *os.File) error {
-	var closeErr error
-	if lockFile != nil {
-		closeErr = lockFile.Close()
+func releaseDirLock(_ string, lockFile *os.File) error {
+	if lockFile == nil {
+		return nil
 	}
-	removeErr := os.Remove(filepath.Join(dir, lockFileName))
-	if removeErr != nil && !errors.Is(removeErr, os.ErrNotExist) {
-		if closeErr != nil {
-			return fmt.Errorf("close store lock: %v; remove store lock: %w", closeErr, removeErr)
-		}
-		return fmt.Errorf("remove store lock: %w", removeErr)
+	unlockErr := unlockExclusive(lockFile)
+	closeErr := lockFile.Close()
+	if unlockErr != nil && closeErr != nil {
+		return fmt.Errorf("unlock store dir: %v; close store lock: %w", unlockErr, closeErr)
+	}
+	if unlockErr != nil {
+		return fmt.Errorf("unlock store dir: %w", unlockErr)
 	}
 	return closeErr
 }

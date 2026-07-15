@@ -98,6 +98,28 @@ func TestStoreLocksDataDir(t *testing.T) {
 	defer reopened.Close()
 }
 
+func TestStoreLockSurvivesStaleLockFile(t *testing.T) {
+	dir := t.TempDir()
+
+	lockFile, err := acquireDirLock(dir)
+	if err != nil {
+		t.Fatalf("acquire first lock: %v", err)
+	}
+	// Closing the process handle releases the OS lock even though the marker
+	// file remains, which models the state left by an interrupted process.
+	if err := lockFile.Close(); err != nil {
+		t.Fatalf("close first lock handle: %v", err)
+	}
+
+	recovered, err := acquireDirLock(dir)
+	if err != nil {
+		t.Fatalf("acquire after stale marker: %v", err)
+	}
+	if err := releaseDirLock(dir, recovered); err != nil {
+		t.Fatalf("release recovered lock: %v", err)
+	}
+}
+
 func TestStoreSetWithTTL(t *testing.T) {
 	store, err := Open(t.TempDir())
 	if err != nil {
