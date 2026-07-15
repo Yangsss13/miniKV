@@ -1,254 +1,209 @@
 # MiniKV
 
-MiniKV 是一个基于 Go 实现的轻量级嵌入式 KV 存储组件，定位是 FlowPilot 的底层运行状态存储，同时也可以作为独立组件使用。
+MiniKV 是一个使用 Go 实现的轻量级嵌入式 KV 存储组件，适合保存任务状态、checkpoint 和临时运行数据。它以 `map[string]string` 作为内存索引，通过 WAL 提供重启恢复能力，并实现了 TTL、Batch、Snapshot 和 Compaction 等完整的基础存储流程。
 
-它不是数据库内核项目，也不主打“高性能分布式存储”。当前目标是小而完整：能跑、能测、能讲清楚 WAL、恢复、并发安全、TTL 过期删除和 WAL 压缩。
+这个项目的目标是用较小的代码规模把存储组件的关键问题做清楚。它不是 Redis 的替代品，也不是分布式数据库。
 
 ## 功能特性
 
-- 基于 `map[string]string` 的内存索引。
-- 支持 `Set`、`Get`、`Delete`。
-- 支持 `SetWithTTL` 设置过期 key。
-- 使用 JSON Lines 格式实现 WAL 追加日志。
-- 服务启动时通过 replay WAL 恢复内存状态。
-- 支持手动 Snapshot，启动时先加载 Snapshot，再 replay 后续 WAL。
-- WAL 中记录 TTL 的绝对过期时间 `expire_at`，重启后仍能保持正确过期语义。
-- 支持 `Get` 时惰性删除过期 key。
-- 支持后台定期清理过期 key，清理间隔可配置。
-- 支持手动 WAL compaction，解决日志文件持续增长问题。
-- 支持按 WAL 文件大小自动触发 compaction。
-- 使用 `sync.RWMutex` 保证并发访问安全。
-- 提供单元测试、race 检测和基础 benchmark。
-- 可用于保存 Agent / Workflow 的运行时 checkpoint。
+- `Set`、`Get`、`Delete` 和 `SetWithTTL` 基础操作。
+- `Batch` 批量写入，整批校验后以单条 WAL 记录提交。
+- 追加式 JSON Lines WAL，每条新记录带 CRC32 checksum。
+- 启动时 replay WAL，恢复最终内存状态。
+- 识别并截断尾部半写记录；拒绝中间损坏和 checksum 不一致的记录。
+- TTL 使用绝对过期时间，结合惰性删除和后台定期清理。
+- Snapshot + 增量 WAL 恢复，减少长 WAL 的启动回放成本。
+- 手动 Compaction 和按 WAL 大小触发的自动 Compaction。
+- 数据目录独占，避免两个 Store 同时写入同一份 WAL。
+- 单元测试、race 检测和 benchmark。
 
-## 基本用法
+## 快速开始
+
+要求 Go 1.22 或更高版本。
+
+```bash
+go get github.com/Yangsss13/miniKV
+```
 
 ```go
-store, err := minikv.Open("./data")
-if err != nil {
-    panic(err)
-}
-defer store.Close()
+package main
 
-if err := store.Set("task:1", "running"); err != nil {
-    panic(err)
-}
+import (
+    "fmt"
+    "log"
+    "time"
 
-value, ok := store.Get("task:1")
-if ok {
-    fmt.Println(value)
-}
+    "github.com/Yangsss13/miniKV"
+)
 
-if err := store.Delete("task:1"); err != nil {
-    panic(err)
+func main() {
+    store, err := minikv.OpenWithOptions("./data", minikv.Options{
+        CleanupInterval:     time.Minute,
+        AutoCompactMinBytes: 64 * 1024 * 1024,
+    })
+    if err != nil {
+        log.Fatal(err)
+    }
+    defer store.Close()
+
+    if err := store.Set("task:1", "running"); err != nil {
+        log.Fatal(err)
+    }
+
+    value, ok := store.Get("task:1")
+    if ok {
+        fmt.Println(value)
+    }
+
+    if err := store.SetWithTTL("task:2", "pending", 10*time.Second); err != nil {
+        log.Fatal(err)
+    }
 }
 ```
 
-设置 TTL：
+批量写入：
 
 ```go
-store.SetWithTTL("task:2", "pending", 10*time.Second)
-```
-
-自定义后台清理间隔：
-
-```go
-store, err := minikv.OpenWithOptions("./data", minikv.Options{
-    CleanupInterval: time.Minute,
-    AutoCompactMinBytes: 64 * 1024 * 1024,
+err := store.Batch([]minikv.BatchOp{
+    {Op: minikv.BatchSet, Key: "task:1", Value: "running"},
+    {Op: minikv.BatchSetTTL, Key: "task:2", Value: "temporary", TTL: time.Minute},
+    {Op: minikv.BatchDelete, Key: "task:old"},
 })
 ```
 
-## WAL 记录格式
+手动生成 Snapshot 或压缩 WAL：
 
-MiniKV 使用 JSON Lines 作为 WAL 格式，一行表示一条操作记录：
+```go
+if err := store.Snapshot(); err != nil {
+    log.Fatal(err)
+}
 
-```json
-{"op":"set","key":"task:1","value":"running"}
-{"op":"set","key":"task:2","value":"pending","expire_at":"2026-07-08T10:00:10Z"}
-{"op":"del","key":"task:1"}
+if err := store.Compact(); err != nil {
+    log.Fatal(err)
+}
 ```
 
-`SetWithTTL` 写入 WAL 时记录的是绝对过期时间 `expire_at`，而不是相对 TTL。这样可以避免服务重启后 key 被重新赋予完整 TTL，导致生命周期被错误延长。
+## 核心设计
 
-## 写入流程
+### 写入流程
 
-`Set` 和 `Delete` 都遵循“先写 WAL，再更新内存”的顺序：
+`Set`、`Delete`、`SetWithTTL` 和 `Batch` 遵循同一条写入规则：
 
 ```text
-校验参数
-加写锁
-追加 WAL 记录
-Sync 刷盘
-更新 data/expires
-释放写锁
+校验输入
+  -> 获取写锁
+  -> 追加 WAL 记录
+  -> Sync 刷盘
+  -> 更新 data/expires
+  -> 释放写锁
+  -> 按配置检查是否需要自动 Compaction
 ```
 
-如果 WAL 写入失败，内存不会更新。这样可以避免出现“当前进程里看到了新状态，但重启后无法恢复”的问题。
+只有 WAL 写入和 `Sync` 成功后，MiniKV 才更新内存，避免当前进程看到无法在重启后恢复的新状态。每次写入都调用 `Sync`，提高了恢复可靠性，也直接限制了写吞吐量。
 
-## 恢复流程
+### WAL 与恢复
 
-`Open(dir)` 会从 WAL 中恢复内存状态：
+WAL 使用一行一条 JSON 记录的格式。新记录将操作和 CRC32 checksum 包装在一起：
+
+```json
+{"record":{"op":"set","key":"task:1","value":"running"},"checksum":123456789}
+```
+
+MiniKV 仍可读取旧版无 checksum 的 WAL 记录。恢复时必须按写入顺序 replay，因为同一个 key 的最终状态取决于最后一次有效操作。
+
+`Open(dir)` 的恢复流程为：
 
 ```text
 创建空的 data/expires
-打开 minikv.wal
-如果存在 minikv.snapshot，先加载 snapshot 里的 data/expires
-从 snapshot 记录的 wal_offset 继续读取 WAL
-如果没有 snapshot，就从 WAL 开头读取
-set：恢复 data 和可选 expire_at
-del：删除 data 和 expires
-将文件指针移动到 WAL 末尾，准备后续追加写
+  -> 打开 WAL
+  -> 存在 Snapshot 时先加载 Snapshot
+  -> 从 Snapshot 记录的 wal_offset 继续 replay WAL
+  -> 没有 Snapshot 时从 WAL 开头 replay
+  -> 将文件指针移到末尾
+  -> 启动 TTL cleaner
 ```
 
-如果 replay 时发现 TTL 记录已经过期，MiniKV 会跳过该 key，不再恢复到内存中。
+如果最后一条 WAL 因半写而不完整，恢复会将其截断，视为该操作没有成功提交；如果损坏发生在中间，或完整记录的 checksum 不一致，恢复会直接报错，避免返回不可信状态。
 
-## TTL 过期策略
+### TTL
 
-MiniKV 使用 `expires map[string]time.Time` 保存设置了 TTL 的 key 的绝对过期时间。
+MiniKV 使用两张 map 保存当前状态：
 
-当前实现结合了两种过期删除策略：
-
-- 惰性删除：`Get` 时检查 key 是否过期，如果已过期，就删除 `data` 和 `expires`，并返回不存在。
-- 定期删除：后台 cleaner 定期扫描 `expires`，主动清理过期 key。
-
-定期删除扫描的是 `expires`，不是全量 `data`。这样可以跳过所有永久 key，减少扫描范围。
-
-当前版本仍然会全量扫描 `expires`。如果 TTL key 数量很大，后续可以优化为：
-
-- 分批扫描。
-- 抽样扫描。
-- 最小堆。
-- 时间轮。
-
-## Snapshot
-
-`Snapshot()` 会把当前仍有效的 `data/expires` 写入 `minikv.snapshot`，并记录当前 WAL offset：
-
-```text
-加写锁
-获取当前 WAL offset
-复制当前有效 data/expires
-写入临时 snapshot 文件
-Sync 临时文件
-用临时文件替换旧 snapshot
-释放写锁
+```go
+data    map[string]string
+expires map[string]time.Time
 ```
 
-Snapshot 只代表某一刻的状态。Snapshot 之后的新写入仍然记录在 WAL 中，因此恢复时需要先加载 snapshot，再 replay `wal_offset` 之后的 WAL。
+永久 key 只存在于 `data`，TTL key 还会在 `expires` 中保存绝对过期时间 `expire_at`。记录绝对时间可以避免程序重启后重新计算完整 TTL，错误延长 key 的生命周期。
 
-如果执行 `Compact()` 重写 WAL，旧 snapshot 里的 `wal_offset` 会失效，所以 MiniKV 会删除旧 snapshot，让下一次恢复从 compact 后的新 WAL 开始。
+过期数据通过两种方式清理：
 
-## WAL Compaction
+- 惰性删除：`Get` 发现 key 已过期时立即删除并返回不存在。
+- 定期删除：后台 cleaner 定期扫描 `expires`，删除无人访问的过期 key。
 
-WAL 是追加写入的，如果一直保留所有历史操作，文件会越来越大，启动 replay 也会越来越慢。
+### Snapshot 与 Compaction
 
-`Compact()` 会根据当前内存状态重写 WAL：
+两者解决的问题不同：
 
-```text
-加写锁
-跳过已删除 key
-跳过已过期 TTL key
-将当前仍有效的 key 写入临时 WAL
-Sync 临时 WAL
-关闭旧 WAL
-用临时 WAL 替换旧 WAL
-重新打开 WAL，并移动到文件末尾
-释放写锁
-```
+| 机制 | 解决的问题 | 实现方式 |
+| --- | --- | --- |
+| Snapshot | 减少启动恢复时需要 replay 的记录 | 保存当前 `data/expires` 和对应的 `wal_offset` |
+| Compaction | 控制 WAL 文件持续增长 | 根据当前有效状态重写一份精简 WAL |
 
-Compaction 后的新 WAL 表示的是“当前仍然有效的最终状态”，不是完整历史。因此已经删除的 key 不需要再写 tombstone。
+Snapshot 之后的写入仍然追加到 WAL。恢复时先加载 Snapshot，再 replay `wal_offset` 之后的增量记录。Compaction 会改变整个 WAL 的位置，因此完成后会移除 offset 已失效的旧 Snapshot。
 
-Compaction 必须持有写锁，因为它需要基于 `data/expires` 生成一个一致的状态快照。如果同时发生 `Set`、`Delete`、惰性删除或后台 cleaner 删除，新 WAL 就可能和真实状态不一致。
+Snapshot 和 Compaction 都持有写锁，以保证生成的磁盘状态与同一时刻的内存状态一致。
 
-如果设置了 `Options.AutoCompactMinBytes`，MiniKV 会在 `Set`、`SetWithTTL`、`Delete` 或 `Batch` 成功后检查 WAL 文件大小，超过阈值时自动触发 `Compact()`。阈值小于等于 0 表示关闭自动 compaction。
+### Batch
 
-## 测试
+`Batch` 会先校验整批操作，再把整批内容编码成一条 WAL 记录，成功刷盘后统一更新内存。这样可以避免非法操作导致内存只应用半批，也避免恢复时只 replay 到批次的一部分。
 
-运行单元测试：
+它不是带回滚和隔离级别的数据库事务；如果底层 `Sync` 返回错误，调用方应把本次提交结果视为不确定，并通过重试或重新打开 Store 确认状态。
 
-```bash
-go test ./...
-```
+## Checkpoint 场景
 
-运行 race 检测：
-
-```bash
-go test -race ./...
-```
-
-当前测试覆盖：
-
-- `Set/Get/Delete`。
-- 空 key 校验。
-- `Close` 后拒绝写入。
-- WAL 重启恢复。
-- TTL 过期。
-- TTL 从 WAL 恢复。
-- 后台定期删除。
-- Snapshot + 后续 WAL 恢复。
-- Batch 原子应用、非法 Batch 拒绝和重启恢复。
-- WAL checksum 不一致拒绝恢复、尾部半写截断。
-- WAL compaction。
-- 自动 compaction。
-- 同一数据目录重复 Open 拒绝与 Close 后重新 Open。
-- checkpoint 关闭后恢复。
-- 并发 `Set/Get`。
-
-## Benchmark
-
-运行 benchmark：
-
-```bash
-go test -bench BenchmarkStore -benchmem -run none -count=1 .
-```
-
-2026-07-15 本地结果（Windows/amd64，13th Gen Intel Core i9-13980HX）：
-
-```text
-BenchmarkStoreSet-32                     368326 ns/op      774 B/op      8 allocs/op
-BenchmarkStoreGet-32                         69.18 ns/op    13 B/op      1 allocs/op
-BenchmarkStoreSetWithTTL-32              311708 ns/op      916 B/op      7 allocs/op
-BenchmarkStoreBatch-32                   381909 ns/op     1867 B/op     18 allocs/op
-BenchmarkStoreCompact-32               14647385 ns/op     8680 B/op     88 allocs/op
-BenchmarkStoreRecoverFromFullWAL-32     3120641 ns/op   921029 B/op  14057 allocs/op
-BenchmarkStoreRecoverFromSnapshot-32    1782241 ns/op   389011 B/op   3224 allocs/op
-```
-
-`Set`、`SetWithTTL` 和 `Batch` 都会写 WAL 并调用 `Sync` 刷盘，所以写入明显慢于 `Get`。这是当前版本为了恢复可靠性做出的取舍。Snapshot 恢复先加载状态文件，再 replay 少量后续 WAL，因此在该样本下比全量 WAL replay 更快、分配更少。
-
-## Agent Checkpoint 示例
-
-MiniKV 可以用来保存任务执行过程中的轻量运行时状态。例如 Agent 执行任务时，可以用任务 ID 作为 key 保存当前步骤：
+上层任务系统可以把少量运行时恢复状态编码为 JSON 后写入 MiniKV：
 
 ```text
 checkpoint:task:42 -> {"task_id":"task:42","current_step":2,"status":"running"}
 ```
 
-服务重启后重新 `Open` MiniKV，即可读取 checkpoint，判断任务恢复时应该从哪个步骤继续。MySQL 仍然保存任务、步骤、日志等业务事实，MiniKV 只保存运行时恢复所需的小状态。
+服务重启后重新打开同一数据目录即可读取 checkpoint。任务定义、执行日志等业务事实仍应由上层系统保存；MiniKV 只负责 checkpoint 的持久化和恢复，不决定业务从哪一步继续执行。
 
-## 最终 v2 状态
+## 测试
 
-MiniKV 本体已收口为最终可投递版。
+```bash
+go test ./...
+go test -race ./...
+go test -bench BenchmarkStore -benchmem -run none -count=1 .
+```
 
-已完成：
+测试覆盖基础读写、参数校验、关闭状态、WAL 恢复、TTL、Batch、Snapshot、Compaction、目录独占、checkpoint、并发访问，以及尾部半写和中间损坏等失败场景。
 
-- Batch。
-- Snapshot + 增量 WAL。
-- WAL checksum。
-- 尾部半写截断。
-- 自动 Compaction。
-- 数据目录独占。
-- checkpoint 存储示例。
-- Batch、Snapshot 恢复和全量 WAL replay 专项 benchmark。
+2026-07-15 本地 benchmark（Windows/amd64，13th Gen Intel Core i9-13980HX）：
 
-FlowPilot 主执行流程中的 checkpoint 保存与恢复属于主业务项目集成工作，不再阻塞 MiniKV 本体收口。MiniKV 仍不做 LSM Tree、MVCC、Raft 和分布式复制。
+```text
+BenchmarkStoreSet-32                     306115 ns/op      714 B/op      8 allocs/op
+BenchmarkStoreGet-32                         70.79 ns/op    13 B/op      1 allocs/op
+BenchmarkStoreSetWithTTL-32              373960 ns/op      919 B/op      7 allocs/op
+BenchmarkStoreBatch-32                   302345 ns/op     1947 B/op     18 allocs/op
+BenchmarkStoreCompact-32               14085819 ns/op     8802 B/op     90 allocs/op
+BenchmarkStoreRecoverFromFullWAL-32     3122417 ns/op   921116 B/op  14057 allocs/op
+BenchmarkStoreRecoverFromSnapshot-32    1447365 ns/op   388946 B/op   3224 allocs/op
+```
 
-## 当前限制
+结果只反映该机器和当前测试数据。写操作包含 WAL `Sync`，因此明显慢于内存读取；在这组 1000 条基础记录和 10 条增量记录的样本中，Snapshot 恢复比全量 WAL replay 耗时更低、内存分配更少。
 
-- WAL 使用 JSON Lines，便于阅读和调试，但不如二进制格式紧凑。
-- 每次写入都调用 `Sync`，提高恢复语义，但写性能较低。
-- 定期删除目前全量扫描 `expires`。
-- Snapshot 需要手动触发，暂未根据 WAL 文件大小或恢复成本自动生成。
-- 当前已提供 Agent checkpoint 存储示例，尚未在 FlowPilot 主流程中接入真实恢复逻辑。
-- 最终 v2 仍不实现 LSM Tree、MVCC、Raft 和分布式复制。
+## 项目边界
+
+MiniKV 有意保持较小范围，目前不实现 LSM Tree、MVCC、SQL 事务、Raft、复制和分布式存储。
+
+当前实现仍有以下限制：
+
+- JSON Lines WAL 易于阅读和调试，但空间利用率和编解码效率不如二进制格式。
+- 每次写入都调用 `Sync`，可靠性优先，但不适合高吞吐写入场景。
+- `Get` 可能触发惰性删除，因此当前使用写锁，读并发仍有优化空间。
+- 定期清理会扫描全部 TTL key；大规模 TTL 场景可进一步使用分批扫描、最小堆或时间轮。
+- Snapshot 需要手动触发，Compaction 期间也会阻塞其他读写。
+- 目录锁使用独占锁文件；进程异常退出可能留下锁文件，需要在确认没有活跃实例后人工清理。
+- 临时文件替换流程适合当前学习项目，生产级存储还需要更严格的目录同步、故障注入和跨平台原子替换验证。
