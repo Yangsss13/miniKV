@@ -60,6 +60,27 @@ func BenchmarkStoreSetWithTTL(b *testing.B) {
 	}
 }
 
+func BenchmarkStoreBatch(b *testing.B) {
+	store, err := OpenWithOptions(b.TempDir(), Options{CleanupInterval: time.Hour})
+	if err != nil {
+		b.Fatalf("open store: %v", err)
+	}
+	defer store.Close()
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		ops := []BatchOp{
+			{Op: BatchSet, Key: fmt.Sprintf("batch:%d:1", i), Value: "value:1"},
+			{Op: BatchSet, Key: fmt.Sprintf("batch:%d:2", i), Value: "value:2"},
+			{Op: BatchDelete, Key: fmt.Sprintf("batch:%d:old", i)},
+		}
+		if err := store.Batch(ops); err != nil {
+			b.Fatalf("batch: %v", err)
+		}
+	}
+}
+
 func BenchmarkStoreCompact(b *testing.B) {
 	b.ReportAllocs()
 	for i := 0; i < b.N; i++ {
@@ -82,6 +103,70 @@ func BenchmarkStoreCompact(b *testing.B) {
 
 		if err := store.Close(); err != nil {
 			b.Fatalf("close store: %v", err)
+		}
+	}
+}
+
+func BenchmarkStoreRecoverFromFullWAL(b *testing.B) {
+	dir := b.TempDir()
+	store, err := OpenWithOptions(dir, Options{CleanupInterval: time.Hour})
+	if err != nil {
+		b.Fatalf("open store: %v", err)
+	}
+	for i := 0; i < 1000; i++ {
+		if err := store.Set(fmt.Sprintf("key:%d", i), "value"); err != nil {
+			b.Fatalf("set: %v", err)
+		}
+	}
+	if err := store.Close(); err != nil {
+		b.Fatalf("close store: %v", err)
+	}
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		store, err := OpenWithOptions(dir, Options{CleanupInterval: time.Hour})
+		if err != nil {
+			b.Fatalf("reopen store: %v", err)
+		}
+		if err := store.Close(); err != nil {
+			b.Fatalf("close reopened store: %v", err)
+		}
+	}
+}
+
+func BenchmarkStoreRecoverFromSnapshot(b *testing.B) {
+	dir := b.TempDir()
+	store, err := OpenWithOptions(dir, Options{CleanupInterval: time.Hour})
+	if err != nil {
+		b.Fatalf("open store: %v", err)
+	}
+	for i := 0; i < 1000; i++ {
+		if err := store.Set(fmt.Sprintf("key:%d", i), "value"); err != nil {
+			b.Fatalf("set: %v", err)
+		}
+	}
+	if err := store.Snapshot(); err != nil {
+		b.Fatalf("snapshot: %v", err)
+	}
+	for i := 0; i < 10; i++ {
+		if err := store.Set(fmt.Sprintf("after-snapshot:%d", i), "value"); err != nil {
+			b.Fatalf("set after snapshot: %v", err)
+		}
+	}
+	if err := store.Close(); err != nil {
+		b.Fatalf("close store: %v", err)
+	}
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		store, err := OpenWithOptions(dir, Options{CleanupInterval: time.Hour})
+		if err != nil {
+			b.Fatalf("reopen store: %v", err)
+		}
+		if err := store.Close(); err != nil {
+			b.Fatalf("close reopened store: %v", err)
 		}
 	}
 }

@@ -187,8 +187,12 @@ go test -race ./...
 - TTL 从 WAL 恢复。
 - 后台定期删除。
 - Snapshot + 后续 WAL 恢复。
+- Batch 原子应用、非法 Batch 拒绝和重启恢复。
+- WAL checksum 不一致拒绝恢复、尾部半写截断。
 - WAL compaction。
 - 自动 compaction。
+- 同一数据目录重复 Open 拒绝与 Close 后重新 Open。
+- checkpoint 关闭后恢复。
 - 并发 `Set/Get`。
 
 ## Benchmark
@@ -199,16 +203,19 @@ go test -race ./...
 go test -bench BenchmarkStore -benchmem -run none -count=1 .
 ```
 
-一次本地示例结果：
+2026-07-15 本地结果（Windows/amd64，13th Gen Intel Core i9-13980HX）：
 
 ```text
-BenchmarkStoreSet-32             333413 ns/op     355 B/op    4 allocs/op
-BenchmarkStoreGet-32                 72 ns/op      13 B/op    1 allocs/op
-BenchmarkStoreSetWithTTL-32      313828 ns/op     467 B/op    4 allocs/op
-BenchmarkStoreCompact-32       17883733 ns/op   13500 B/op  136 allocs/op
+BenchmarkStoreSet-32                     368326 ns/op      774 B/op      8 allocs/op
+BenchmarkStoreGet-32                         69.18 ns/op    13 B/op      1 allocs/op
+BenchmarkStoreSetWithTTL-32              311708 ns/op      916 B/op      7 allocs/op
+BenchmarkStoreBatch-32                   381909 ns/op     1867 B/op     18 allocs/op
+BenchmarkStoreCompact-32               14647385 ns/op     8680 B/op     88 allocs/op
+BenchmarkStoreRecoverFromFullWAL-32     3120641 ns/op   921029 B/op  14057 allocs/op
+BenchmarkStoreRecoverFromSnapshot-32    1782241 ns/op   389011 B/op   3224 allocs/op
 ```
 
-`Set` 和 `SetWithTTL` 每次都会写 WAL 并调用 `Sync` 刷盘，所以写入明显慢于 `Get`。这是当前版本为了恢复可靠性做出的取舍。
+`Set`、`SetWithTTL` 和 `Batch` 都会写 WAL 并调用 `Sync` 刷盘，所以写入明显慢于 `Get`。这是当前版本为了恢复可靠性做出的取舍。Snapshot 恢复先加载状态文件，再 replay 少量后续 WAL，因此在该样本下比全量 WAL replay 更快、分配更少。
 
 ## Agent Checkpoint 示例
 
@@ -220,17 +227,22 @@ checkpoint:task:42 -> {"task_id":"task:42","current_step":2,"status":"running"}
 
 服务重启后重新 `Open` MiniKV，即可读取 checkpoint，判断任务恢复时应该从哪个步骤继续。MySQL 仍然保存任务、步骤、日志等业务事实，MiniKV 只保存运行时恢复所需的小状态。
 
-## 最终 v2 规划
+## 最终 v2 状态
 
-v1.5 是可投递版本，不是项目终点。当前规划内的最终 v2 限定为：
+MiniKV 本体已收口为最终可投递版。
 
-- Batch 批量写入：一组操作作为一个 WAL 记录提交，明确“整批成功或整批失败”的边界。
-- WAL 损坏/半写处理：增加长度或校验信息，允许安全忽略或截断最后一条半写记录。
-- 目录独占：避免两个 Store 同时打开同一个数据目录造成 WAL 竞争。
-- Agent 集成：为 FlowPilot 保存 `checkpoint:task:{id}` 和 runtime state，并在主业务项目中接入真实执行流程。
-- v2 Benchmark：比较普通写、Batch、Snapshot 恢复和 WAL 全量 replay。
+已完成：
 
-v2 仍不做 LSM Tree、MVCC、Raft 和分布式复制，避免偏离“轻量嵌入式状态存储”的定位。
+- Batch。
+- Snapshot + 增量 WAL。
+- WAL checksum。
+- 尾部半写截断。
+- 自动 Compaction。
+- 数据目录独占。
+- checkpoint 存储示例。
+- Batch、Snapshot 恢复和全量 WAL replay 专项 benchmark。
+
+FlowPilot 主执行流程中的 checkpoint 保存与恢复属于主业务项目集成工作，不再阻塞 MiniKV 本体收口。MiniKV 仍不做 LSM Tree、MVCC、Raft 和分布式复制。
 
 ## 当前限制
 
